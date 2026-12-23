@@ -130,6 +130,7 @@ class MIO3SK_MT_select_keys_edit(Menu):
         layout.operator("object.mio3sk_select_all_unused", icon="CHECKMARK")
         layout.operator("object.mio3sk_select_all_by_verts", icon="CHECKMARK")
         layout.operator("object.mio3sk_select_all_asymmetry", icon="CHECKMARK")
+        layout.operator("object.mio3sk_select_asymmetric_shapes", icon="CHECKMARK")
         layout.operator("object.mio3sk_select_all_error", icon="CHECKMARK")
 
         layout.separator()

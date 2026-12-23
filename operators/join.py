@@ -1,10 +1,9 @@
 import bpy
-import bmesh
-import numpy as np
 from bpy.props import BoolProperty, EnumProperty
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key, get_unique_name
 from ..utils.ext_data import clear_filter, refresh_data
+from ..utils.mesh import read_key_co, write_key_co, write_shape_co
 
 # shape_key_transfer_op = bpy.ops.object.shape_key_transfer.get_rna_type()
 # join_shapes_op = bpy.ops.object.join_shapes.get_rna_type()
@@ -100,32 +99,18 @@ class OBJECT_OT_mio3sk_join_keys(Mio3SKOperator):
             if snapshot:
                 self._restore_values(snapshot)
 
-            v_len = len(obj.data.vertices)
-
-            shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            new_kb.data.foreach_get("co", shape_co_flat)
-
+            shape_co = read_key_co(new_kb)
             if basis_kb == active_kb:
-                shape_co = shape_co_flat.reshape(-1, 3)
-                bm = bmesh.new()
-                bm.from_mesh(obj.data)
-                bm.verts.ensure_lookup_table()
-                for i in range(len(bm.verts)):
-                    bm.verts[i].co = shape_co[i]
-                bm.to_mesh(obj.data)
-                bm.free()
+                write_shape_co(obj, basis_kb, shape_co)
             else:
-                active_kb.data.foreach_set("co", shape_co_flat)
-
-            bas_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            basis_kb.data.foreach_get("co", bas_co_flat)
+                write_key_co(active_kb, shape_co)
 
             for kb in reversed(use_key_blocks):
                 if kb != active_kb:
                     if self.clear_value:
                         kb.value = 0.0
                     # if self.clear_shape:
-                    #     kb.data.foreach_set("co", bas_co_flat)
+                    #     write_key_co(kb, read_key_co(basis_kb))
 
             obj.shape_key_remove(new_kb)
             if basis_kb != active_kb:
@@ -141,6 +126,7 @@ class OBJECT_OT_mio3sk_join_keys(Mio3SKOperator):
                 mix_names.add(shape_keys.reference_key.name)
                 snapshot = self._snapshot_and_zero_unselected(key_blocks, mix_names)
             new_key = obj.shape_key_add(name=get_unique_name(key_blocks.keys(), "Key"), from_mix=True)
+            new_key.value = 0.0  # 5.0 以降は 1.0 で追加される
             if snapshot:
                 self._restore_values(snapshot)
             obj.active_shape_key_index = key_blocks.find(new_key.name)

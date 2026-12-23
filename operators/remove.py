@@ -50,7 +50,7 @@ class OBJECT_OT_mio3sk_remove(Mio3SKOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         col = layout.column()
@@ -144,7 +144,7 @@ class OBJECT_OT_mio3sk_remove_drivers(Mio3SKOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         layout.prop(self, "mode", expand=True)

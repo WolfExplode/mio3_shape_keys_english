@@ -1,12 +1,14 @@
+from importlib import import_module
+
+import addon_utils
 import bpy
-import bmesh
 import numpy as np
-from mathutils import kdtree
 from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, has_shape_key
-from ..utils.ext_data import refresh_filter_flag, refresh_ui_select, clear_filter
+from ..utils.mesh import NearestPoints, read_key_co
+from ..utils.ext_data import check_update, refresh_filter_flag, refresh_ui_select, clear_filter
 
 
 class MIO3SKSelectKeysBase(Mio3SKOperator):
@@ -46,24 +48,16 @@ class OBJECT_OT_mio3sk_select_all_unused(MIO3SKSelectKeysBase):
     def execute(self, context):
         self.start_time()
         obj = context.active_object
-        me = obj.data
         key_blocks = obj.data.shape_keys.key_blocks
         basis_kb = obj.data.shape_keys.reference_key
 
         clear_filter(context, obj)
 
-        v_len = len(me.vertices)
-
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-        basis_co = basis_co_flat.reshape(-1, 3)
+        basis_co = read_key_co(basis_kb)
 
         select_keys = set()
         for kb in key_blocks[1:]:
-            shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            kb.data.foreach_get("co", shape_co_flat)
-            shape_co = shape_co_flat.reshape(-1, 3)
-            if np.any(np.abs(basis_co - shape_co) > self.threshold):
+            if np.any(np.abs(basis_co - read_key_co(kb)) > self.threshold):
                 continue
             select_keys.add(kb.name)
 
@@ -119,25 +113,16 @@ class OBJECT_OT_mio3sk_select_all_by_verts(MIO3SKSelectKeysBase):
 
         clear_filter(context, obj)
 
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-
-        selected_vert_indices = [v.index for v in bm.verts if v.select]
-        basis_layer = bm.verts.layers.shape.get(obj.data.shape_keys.reference_key.name)
+        obj.update_from_editmode()
+        selected = np.empty(len(obj.data.vertices), dtype=bool)
+        obj.data.vertices.foreach_get("select", selected)
+        basis_co = read_key_co(obj.data.shape_keys.reference_key)[selected]
 
         select_keys = set()
         for kb in key_blocks[1:]:
-            shape_layer = bm.verts.layers.shape.get(kb.name)
-            for vert_idx in selected_vert_indices:
-                v = bm.verts[vert_idx]
-                basis_co = v[basis_layer]
-                shape_co = v[shape_layer]
-                delta = (basis_co - shape_co).length
-                if delta > self.threshold:
-                    select_keys.add(kb.name)
-                    break
-
-        bm.free()
+            delta = np.linalg.norm(basis_co - read_key_co(kb)[selected], axis=1)
+            if np.any(delta > self.threshold):
+                select_keys.add(kb.name)
 
         for ext in obj.mio3sk.ext_data:
             ext["select"] = ext.name in select_keys
@@ -194,38 +179,24 @@ class OBJECT_OT_mio3sk_select_all_asymmetry(MIO3SKSelectKeysBase):
 
         v_len = len(obj.data.vertices)
 
-        visible_verts = None
+        visible_verts = np.arange(v_len)
         if self.exclude_hide:
-            visible_verts = np.array([v.index for v in obj.data.vertices if not v.hide], dtype=np.int32)
+            hide = np.empty(v_len, dtype=bool)
+            obj.data.vertices.foreach_get("hide", hide)
+            visible_verts = np.flatnonzero(~hide)
             if len(visible_verts) == 0:
                 return {"CANCELLED"}
 
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-        basis_co = basis_co_flat.reshape(-1, 3)
-
-        kd = kdtree.KDTree(v_len)
-        for i, co in enumerate(basis_co):
-            if self.exclude_hide and i not in visible_verts:
-                continue
-            mirror_co = (-co[0], co[1], co[2])
-            kd.insert(mirror_co, i)
-        kd.balance()
+        basis_co = read_key_co(basis_kb)
 
         threshold = self.threshold
-        mirror_indices = np.full(v_len, -1, dtype=np.int32)
-        pair_indices = []
-
-        for i, co in enumerate(basis_co):
-            if self.exclude_hide and i not in visible_verts:
-                continue
-            co_find = kd.find(co)
-            if co_find[2] < threshold:
-                mirror_indices[i] = co_find[1]
-                pair_indices.append(i)
-
-        pair_indices = np.array(pair_indices, dtype=np.int32)
-        valid_mirror_indices = mirror_indices[pair_indices]
+        mirrored_co = basis_co[visible_verts]
+        queries = mirrored_co.copy()
+        mirrored_co[:, 0] *= -1
+        found, distances = NearestPoints(mirrored_co).find(queries)
+        is_paired = distances < threshold
+        pair_indices = visible_verts[is_paired]
+        valid_mirror_indices = visible_verts[found[is_paired]]
 
         suffix_set = set(self.exclude_suffix)
         candidate_keys = []
@@ -236,10 +207,7 @@ class OBJECT_OT_mio3sk_select_all_asymmetry(MIO3SKSelectKeysBase):
 
         select_keys = set()
         for kb in candidate_keys:
-            shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            kb.data.foreach_get("co", shape_co_flat)
-            shape_co = shape_co_flat.reshape(-1, 3)
-            deformation = shape_co - basis_co
+            deformation = read_key_co(kb) - basis_co
             left_deform = deformation[pair_indices]
             right_deform = deformation[valid_mirror_indices]
             right_deform[:, 0] *= -1
@@ -253,6 +221,137 @@ class OBJECT_OT_mio3sk_select_all_asymmetry(MIO3SKSelectKeysBase):
 
         refresh_filter_flag(context, obj)
         obj.data.update()
+        self.print_time()
+        return {"FINISHED"}
+
+
+def _load_shape_symmetry_check():
+    try:
+        module = import_module("Symmetrize_Plus.symmetry")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"Symmetrize_Plus", "Symmetrize_Plus.symmetry"}:
+            raise
+        for addon in addon_utils.modules():
+            if addon.bl_info.get("name") == "Symmetrize Plus":
+                module = import_module(f"{addon.__name__}.symmetry")
+                break
+        else:
+            raise
+    return module.find_mirror_pairs
+
+
+def _find_asymmetric_shape_keys(shape_keys, find_mirror_pairs, threshold, *, excluded=()):
+    basis = shape_keys.reference_key
+    basis_coordinates = read_key_co(basis)
+    pairs = find_mirror_pairs(basis_coordinates.tolist(), match_distance=threshold)
+    if not pairs:
+        return None
+
+    if excluded:
+        pairs = [(left, right) for left, right in pairs if left not in excluded and right not in excluded]
+        if not pairs:
+            return set()
+
+    left, right = np.asarray(pairs, dtype=np.intp).T
+    selected = set()
+    for key in shape_keys.key_blocks:
+        if key == basis:
+            continue
+        relative = key.relative_key if shape_keys.use_relative else basis
+        reference = basis_coordinates
+        if relative and relative != basis:
+            reference = read_key_co(relative)
+
+        coordinates = read_key_co(key)
+        left_delta = coordinates[left] - reference[left]
+        right_delta = coordinates[right] - reference[right]
+        right_delta[:, 0] *= -1
+        difference = left_delta - right_delta
+        if np.any(np.einsum("ij,ij->i", difference, difference) > threshold * threshold):
+            selected.add(key.name)
+    return selected
+
+
+class OBJECT_OT_mio3sk_select_asymmetric_shapes(MIO3SKSelectKeysBase):
+    bl_idname = "object.mio3sk_select_asymmetric_shapes"
+    bl_label = "Select Asymmetric Shape Keys"
+    bl_description = "Select shape keys that deform mirrored Basis vertices asymmetrically across local X"
+    bl_options = {"REGISTER", "UNDO"}
+
+    threshold: FloatProperty(
+        name="Threshold",
+        description="Maximum mirror-pair distance and tolerated deformation difference in local units",
+        default=0.001,
+        min=1e-8,
+        precision=5,
+        subtype="DISTANCE",
+    )
+    exclude_vertex_group: StringProperty(
+        name="Exclude Vertex Group",
+        description="Skip mirror pairs that include a vertex assigned to this group, including zero-weight assignments",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (
+            super().poll(context)
+            and obj.mode in {"OBJECT", "EDIT"}
+            and has_shape_key(obj)
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, "threshold")
+        obj = context.active_object
+        if obj.vertex_groups:
+            layout.prop_search(self, "exclude_vertex_group", obj, "vertex_groups", text="Exclude Vertex Group")
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        if is_local_obj(obj) and obj.vertex_groups:
+            return context.window_manager.invoke_props_dialog(self)
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        obj = context.active_object
+        if not is_local_obj(obj):
+            return {"CANCELLED"}
+
+        try:
+            find_mirror_pairs = _load_shape_symmetry_check()
+        except (ImportError, AttributeError):
+            self.report({"WARNING"}, "Install or update Symmetrize Plus to use this command")
+            return {"CANCELLED"}
+
+        self.start_time()
+        if obj.mode == "EDIT":
+            obj.update_from_editmode()
+
+        excluded = set()
+        group = obj.vertex_groups.get(self.exclude_vertex_group)
+        if group is not None:
+            group_index = group.index
+            excluded = {
+                vertex.index
+                for vertex in obj.data.vertices
+                if any(weight.group == group_index for weight in vertex.groups)
+            }
+
+        select_keys = _find_asymmetric_shape_keys(
+            obj.data.shape_keys, find_mirror_pairs, self.threshold, excluded=excluded
+        )
+        if select_keys is None:
+            self.report({"WARNING"}, "No mirrored vertex pairs found in the Basis at this threshold")
+            return {"CANCELLED"}
+
+        check_update(context, obj)
+        clear_filter(context, obj)
+        for ext in obj.mio3sk.ext_data:
+            ext["select"] = ext.name in select_keys
+        refresh_filter_flag(context, obj)
         self.print_time()
         return {"FINISHED"}
 
@@ -312,7 +411,7 @@ class OBJECT_OT_mio3sk_select_group_toggle(MIO3SKSelectKeysBase):
         obj = context.active_object
         prop_o = obj.mio3sk
         if not has_shape_key(obj):
-            return None
+            return {"CANCELLED"}
 
         active_ext = prop_o.ext_data.get(self.key)
         if active_ext.is_group and self.alt:
@@ -347,6 +446,10 @@ class OBJECT_OT_mio3sk_select_all_error(MIO3SKSelectKeysBase):
         clear_filter(context, obj)
 
         key_blocks = obj.data.shape_keys.key_blocks
+        values = [0.0] * len(key_blocks)
+        mutes = [False] * len(key_blocks)
+        key_blocks.foreach_get("value", values)
+        key_blocks.foreach_get("mute", mutes)
         key_blocks.foreach_set("value", [0.0] * len(key_blocks))
         key_blocks.foreach_set("mute", [False] * len(key_blocks))
 
@@ -360,6 +463,9 @@ class OBJECT_OT_mio3sk_select_all_error(MIO3SKSelectKeysBase):
             if base_vcount != len(obj.evaluated_get(depsgraph).data.vertices):
                 select_keys.add(kb.name)
             kb.value = 0.0
+
+        key_blocks.foreach_set("value", values)
+        key_blocks.foreach_set("mute", mutes)
 
         for ext in obj.mio3sk.ext_data:
             ext["select"] = ext.name in select_keys
@@ -391,6 +497,7 @@ classes = [
     OBJECT_OT_mio3sk_select_all_unused,
     OBJECT_OT_mio3sk_select_all_by_verts,
     OBJECT_OT_mio3sk_select_all_asymmetry,
+    OBJECT_OT_mio3sk_select_asymmetric_shapes,
     OBJECT_OT_mio3sk_select_all,
     OBJECT_OT_mio3sk_deselect_all,
     OBJECT_OT_mio3sk_select_group_toggle,

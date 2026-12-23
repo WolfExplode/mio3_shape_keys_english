@@ -6,7 +6,7 @@ from bpy.props import BoolProperty, FloatProperty, StringProperty, EnumProperty,
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key
-from ..utils.mesh import find_x_mirror_verts
+from ..utils.mesh import NearestPoints, add_mirror_selection, read_bmesh_co, read_key_co, write_key_co
 
 
 def vertex_group_weights(obj, group_name):
@@ -211,40 +211,11 @@ class MESH_OT_mio3sk_blend(Mio3SKOperator):
                     return {"CANCELLED"}
 
             if obj.mode == "EDIT":
-                return self.execute_blend_mask_edit(context, obj, blend_source, blend_subtract, weights)
-            return self.execute_blend_mask(context, obj, blend_source, blend_subtract, weights)
+                return self.execute_blend_mask_edit(obj, blend_source, blend_subtract, weights)
+            return self.execute_blend_object(obj, blend_source, blend_subtract, weights)
 
         if obj.mode == "OBJECT":
-            basis_kb = obj.data.shape_keys.reference_key
-            target_kb = obj.active_shape_key
-            num_verts = len(obj.data.vertices)
-
-            basis_buf = np.empty(num_verts * 3, dtype=np.float32)
-            source_buf = np.empty(num_verts * 3, dtype=np.float32)
-            target_buf = np.empty(num_verts * 3, dtype=np.float32)
-
-            basis_kb.data.foreach_get("co", basis_buf)
-            blend_source.data.foreach_get("co", source_buf)
-            target_kb.data.foreach_get("co", target_buf)
-
-            basis_co = basis_buf.reshape((num_verts, 3))
-            source_co = source_buf.reshape((num_verts, 3))
-            target_co = target_buf.reshape((num_verts, 3))
-
-            subtract_co = None
-            if blend_subtract is not None:
-                subtract_buf = np.empty(num_verts * 3, dtype=np.float32)
-                blend_subtract.data.foreach_get("co", subtract_buf)
-                subtract_co = subtract_buf.reshape((num_verts, 3))
-
-            result = apply_shape_blend(
-                target_co, basis_co, source_co, subtract_co, self.blend, self.add
-            )
-
-            target_kb.data.foreach_set("co", result.reshape(num_verts * 3))
-            obj.data.update()
-            # self.print_time()
-            return {"FINISHED"}
+            return self.execute_blend_object(obj, blend_source, blend_subtract)
 
         if not self.smooth:
             try:
@@ -259,140 +230,90 @@ class MESH_OT_mio3sk_blend(Mio3SKOperator):
             self.print_time()
             return {"FINISHED"}
 
-        basis_kb = obj.data.shape_keys.reference_key
-
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
+        bm.verts.index_update()
 
-        selected_verts = {v for v in bm.verts if v.select}
+        bm_co = read_bmesh_co(bm)
+        selected = np.array([v.select for v in bm.verts], dtype=bool)
         if obj.use_mesh_mirror_x:
-            selected_verts.update(find_x_mirror_verts(bm, selected_verts))
+            add_mirror_selection(bm_co, selected)
 
-        if not selected_verts:
+        indices = np.flatnonzero(selected)
+        if not len(indices):
             self.report({"WARNING"}, pgettext_rpt("No vertices selected"))
             return {"CANCELLED"}
 
-        selected_verts_list = sorted(selected_verts, key=lambda v: v.index)
-        selected_verts_indices = [v.index for v in selected_verts_list]
-        basis_co = np.array([basis_kb.data[i].co for i in selected_verts_indices])
-        source_co = np.array([blend_source.data[i].co for i in selected_verts_indices])
-        target_co = np.array([v.co for v in selected_verts_list])
-
-        subtract_co = None
-        if blend_subtract is not None:
-            subtract_co = np.array([blend_subtract.data[i].co for i in selected_verts_indices])
-
-        weights = self.calc_weights_shape(selected_verts_list, target_co)
+        weights = self.calc_weights_shape(bm, selected, indices, bm_co[indices].astype(np.float64))
         weights /= np.max(weights)
-        mask = (weights * self.blend)[:, np.newaxis]
-
-        result = apply_shape_blend(
-            target_co, basis_co, source_co, subtract_co, self.blend, self.add, mask=mask
-        )
-
-        for v, new_co in zip(selected_verts_list, result):
-            v.co = new_co
-
-        bm.normal_update()
-        bmesh.update_edit_mesh(obj.data)
+        self.blend_edit_mesh(obj, bm, indices, bm_co, blend_source, blend_subtract, weights)
 
         self.print_time()
         return {"FINISHED"}
 
-    def execute_blend_mask(self, context, obj, blend_source, blend_subtract, weights):
-        basis_kb = obj.data.shape_keys.reference_key
+    def execute_blend_object(self, obj, blend_source, blend_subtract, weights=None):
         target_kb = obj.active_shape_key
-        num_verts = len(obj.data.vertices)
-        basis_buf = np.empty(num_verts * 3, dtype=np.float32)
-        source_buf = np.empty(num_verts * 3, dtype=np.float32)
-        target_buf = np.empty(num_verts * 3, dtype=np.float32)
-
-        basis_kb.data.foreach_get("co", basis_buf)
-        blend_source.data.foreach_get("co", source_buf)
-        target_kb.data.foreach_get("co", target_buf)
-
-        basis_co = basis_buf.reshape((num_verts, 3))
-        source_co = source_buf.reshape((num_verts, 3))
-        target_co = target_buf.reshape((num_verts, 3))
-
-        subtract_co = None
-        if blend_subtract is not None:
-            subtract_buf = np.empty(num_verts * 3, dtype=np.float32)
-            blend_subtract.data.foreach_get("co", subtract_buf)
-            subtract_co = subtract_buf.reshape((num_verts, 3))
-
-        mask = (weights * self.blend)[:, np.newaxis]
         result = apply_shape_blend(
-            target_co, basis_co, source_co, subtract_co, self.blend, self.add, mask=mask
+            read_key_co(target_kb),
+            read_key_co(obj.data.shape_keys.reference_key),
+            read_key_co(blend_source),
+            read_key_co(blend_subtract) if blend_subtract is not None else None,
+            self.blend,
+            self.add,
+            mask=(weights * self.blend)[:, np.newaxis] if weights is not None else None,
         )
-
-        target_kb.data.foreach_set("co", result.reshape(num_verts * 3))
+        write_key_co(target_kb, result)
         obj.data.update()
         self.print_time()
         return {"FINISHED"}
 
-    def execute_blend_mask_edit(self, context, obj, blend_source, blend_subtract, weights):
-        basis_kb = obj.data.shape_keys.reference_key
-
+    def execute_blend_mask_edit(self, obj, blend_source, blend_subtract, weights):
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
-
-        num_verts = len(bm.verts)
-        indices = np.arange(num_verts)
-        basis_co = np.array([basis_kb.data[i].co for i in indices])
-        source_co = np.array([blend_source.data[i].co for i in indices])
-        target_co = np.array([bm.verts[i].co for i in indices])
-
-        subtract_co = None
-        if blend_subtract is not None:
-            subtract_co = np.array([blend_subtract.data[i].co for i in indices])
-
-        mask = (weights * self.blend)[:, np.newaxis]
-        result = apply_shape_blend(
-            target_co, basis_co, source_co, subtract_co, self.blend, self.add, mask=mask
-        )
-
-        for i, new_co in enumerate(result):
-            bm.verts[i].co = new_co
-
-        bm.normal_update()
-        bmesh.update_edit_mesh(obj.data)
+        indices = np.arange(len(bm.verts))
+        self.blend_edit_mesh(obj, bm, indices, read_bmesh_co(bm), blend_source, blend_subtract, weights)
         self.print_time()
         return {"FINISHED"}
 
+    def blend_edit_mesh(self, obj, bm, indices, bm_co, blend_source, blend_subtract, weights):
+        def key_co(kb):
+            return read_key_co(kb)[indices].astype(np.float64)
+
+        result = apply_shape_blend(
+            bm_co[indices],
+            key_co(obj.data.shape_keys.reference_key),
+            key_co(blend_source),
+            key_co(blend_subtract) if blend_subtract is not None else None,
+            self.blend,
+            self.add,
+            mask=(weights * self.blend)[:, np.newaxis],
+        )
+
+        verts = bm.verts
+        for i, new_co in zip(indices.tolist(), result.tolist()):
+            verts[i].co = new_co
+
+        bm.normal_update()
+        bmesh.update_edit_mesh(obj.data)
+
     # ウェイト計算(シェイプ)
-    def calc_weights_shape(self, selected_verts, target_co):
-        vert_to_idx = {v: i for i, v in enumerate(selected_verts)}
+    def calc_weights_shape(self, bm, selected, indices, target_co):
+        # 選択範囲の外につながる頂点が境界
+        is_selected = selected.tolist()
+        verts = bm.verts
+        boundary = np.array(
+            [any(not is_selected[e.other_vert(v).index] for e in v.link_edges) for v in map(verts.__getitem__, indices.tolist())],
+            dtype=bool,
+        )
 
-        boundary_verts = []
-        boundary_indices = []
-        interior_indices = []
-
-        for i, v in enumerate(selected_verts):
-            is_boundary = False
-            for edge in v.link_edges:
-                other_v = edge.other_vert(v)
-                if other_v not in vert_to_idx:
-                    is_boundary = True
-                    boundary_verts.append(v)
-                    boundary_indices.append(i)
-                    break
-            if not is_boundary:
-                interior_indices.append(i)
-
-        num_verts = len(selected_verts)
-        distances = np.zeros(num_verts)
-
-        if not boundary_verts:
-            distances[:] = 1  # 境界がない場合
-        elif not interior_indices:
-            distances[:] = 1  # 境界頂点しかない場合
+        if not boundary.any() or boundary.all():
+            distances = np.ones(len(indices))  # 境界がない場合 / 境界頂点しかない場合
         else:
-            boundary_co = np.array([v.co for v in boundary_verts])
-            interior_target_co = target_co[interior_indices]
-            all_distances = np.linalg.norm(interior_target_co[:, np.newaxis] - boundary_co, axis=2)
-            distances[interior_indices] = np.min(all_distances, axis=1)
-            distances[boundary_indices] = 0.001
+            distances = np.full(len(indices), 0.001)
+            boundary_co = target_co[boundary]
+            interior_co = target_co[~boundary]
+            nearest, _ = NearestPoints(boundary_co).find(interior_co)
+            distances[~boundary] = np.linalg.norm(interior_co - boundary_co[nearest], axis=1)
 
         max_distance = np.max(distances)
         if max_distance < 1e-6:

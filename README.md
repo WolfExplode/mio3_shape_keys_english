@@ -22,6 +22,20 @@ It tracks upstream `master` and adds an English UI (`translation_dict` with `ja_
 
 Note: Blender 5.0 is not recommended. Use Blender 4.x or Blender 5.1+. (API required for Blender 5 compatibility is only available from 5.1 onward, so 5.0 may have latent bugs.)
 
+## Select Asymmetric Shape Keys
+
+With Symmetrize Plus installed, choose **Select Asymmetric Shape Keys** from
+the **Select Keys** menu. The command compares how each non-Basis key
+deforms reliable mirror pairs from the Basis across local X. It skips
+unpaired vertices and includes L/R-suffixed keys. The default threshold
+is 0.001 Blender units. Relative keys are measured against their own
+reference key.
+
+If the mesh has vertex groups, pick **Exclude Vertex Group** in the command
+dialog. The check skips a mirror pair when either vertex belongs to the group,
+including zero-weight assignments. Leave the picker empty to check all mirror
+pairs.
+
 ## Download
 
 https://addon.mio3io.com/
@@ -103,6 +117,10 @@ Base: upstream Ver3 (`3.0.0-beta-20260315`)
 - **Transfer** — Patched `operators/transfer.py` for runtime regressions after upstream merges.
 - **Vertex groups from shape keys** — Weight copy corrected when creating groups from keys.
 
+
+### Tests
+
+`python tests/run.py` checks the main operators in background Blender, on every installed version from 4.2 on. Run it after merging upstream or updating Blender.
 
 ### [Experimental Changes in other branches](https://github.com/WolfExplode/mio3_shape_keys_english/tree/Morph_Brush)
 

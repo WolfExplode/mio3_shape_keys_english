@@ -11,12 +11,10 @@ from ..globals import SHAPE_KEYS_DIR, SHAPE_SYNC_RULES_DIR
 from ..utils import resources
 
 def get_collection_keys(obj: Object):
-    collection_keys = []
+    collection_keys = {}  # 順序を保つため dict
     for cobj in [o for o in obj.mio3sk.syncs.objects if has_shape_key(o)]:
-        for name in cobj.data.shape_keys.key_blocks.keys():
-            if name not in collection_keys:
-                collection_keys.append(name)
-    return collection_keys
+        collection_keys.update(dict.fromkeys(cobj.data.shape_keys.key_blocks.keys()))
+    return list(collection_keys)
 
 
 class OBJECT_OT_mio3sk_shape_key_add(Mio3SKGlobalOperator):
@@ -132,10 +130,8 @@ class OBJECT_OT_mio3sk_some_file(Mio3SKGlobalOperator):
         # context, self.filepath, self.use_setting
         if context.active_object.data.shape_keys is None:
             obj.shape_key_add(name="Basis", from_mix=False)
-        with open(self.filepath) as f:
-            reader = csv.reader(f)
-            for row in reader:
-                addNewKey(row[0], context, obj)
+        for name in read_csv_names(self.filepath):
+            addNewKey(name, context, obj)
 
         obj.active_shape_key_index = len(obj.data.shape_keys.key_blocks) - 1
         refresh_data(context, obj, check=True, group=True)
@@ -173,11 +169,8 @@ class OBJECT_OT_mio3sk_add_preset(Mio3SKGlobalOperator):
         obj = context.active_object
         if context.active_object.data.shape_keys is None:
             obj.shape_key_add(name="Basis", from_mix=False)
-        file = os.path.join(SHAPE_KEYS_DIR, self.type + ".csv")
-        with open(file) as f:
-            reader = csv.reader(f)
-            for row in reader:
-                addNewKey(row[0], context, obj)
+        for name in read_csv_names(os.path.join(SHAPE_KEYS_DIR, resources.shape_keys_items[self.type]["file"])):
+            addNewKey(name, context, obj)
 
         obj.active_shape_key_index = len(obj.data.shape_keys.key_blocks) - 1
 
@@ -185,7 +178,7 @@ class OBJECT_OT_mio3sk_add_preset(Mio3SKGlobalOperator):
 
         if self.setup_rules:
             obj.mio3sk.use_composer = True
-            filepath = os.path.join(SHAPE_SYNC_RULES_DIR, self.type + "_rules.json")
+            filepath = os.path.join(SHAPE_SYNC_RULES_DIR, self.type.lower() + "_rules.json")
             if os.path.exists(filepath):
                 bpy.ops.object.mio3sk_import_composer_rules("EXEC_DEFAULT", filepath=filepath)
 
@@ -206,20 +199,24 @@ class OBJECT_OT_mio3sk_fill_keys(Mio3SKGlobalOperator):
 
     def execute(self, context):
         obj = context.active_object
-        prop_o = obj.mio3sk
 
-        collection_keys = []
-        for cobj in [o for o in prop_o.syncs.objects if has_shape_key(o)]:
-            for name in cobj.data.shape_keys.key_blocks.keys():
-                if name not in collection_keys:
-                    collection_keys.append(name)
-
-        for name in collection_keys:
+        for name in get_collection_keys(obj):
             addNewKey(name, context, obj)
 
         obj.active_shape_key_index = len(obj.data.shape_keys.key_blocks) - 1
         refresh_data(context, obj, check=True, group=True)
         return {"FINISHED"}
+
+
+def read_csv_names(filepath):
+    """CSVの1列目を読み込む"""
+    try:
+        with open(filepath, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except UnicodeDecodeError:  # Excel などのシステムの文字コード
+        with open(filepath, newline="") as f:
+            rows = list(csv.reader(f))
+    return [row[0] for row in rows if row and row[0]]
 
 
 def addNewKey(keyname, context, obj):

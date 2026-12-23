@@ -41,6 +41,8 @@ class OBJECT_OT_mio3sk_generate_mesh(Mio3SKOperator):
 
         x_offset = bbox_width
 
+        values = [0.0] * len(key_blocks)
+        key_blocks.foreach_get("value", values)
         for key in key_blocks:
             key.value = 0.0
 
@@ -53,6 +55,8 @@ class OBJECT_OT_mio3sk_generate_mesh(Mio3SKOperator):
             if ext and ext.is_group:
                 continue
 
+            mute = kb.mute
+            kb.mute = False
             kb.value = 1.0
 
             depsgraph = context.evaluated_depsgraph_get()
@@ -66,7 +70,10 @@ class OBJECT_OT_mio3sk_generate_mesh(Mio3SKOperator):
             x_offset += bbox_width
 
             kb.value = 0.0
+            kb.mute = mute
 
+        for kb, value in zip(key_blocks, values):
+            kb.value = value
         obj.show_only_shape_key = show_only_shape_key
         return {"FINISHED"}
 

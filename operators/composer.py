@@ -1,12 +1,12 @@
 import bpy
 import numpy as np
-from mathutils import Vector, kdtree
 from bpy.props import BoolProperty, IntProperty, EnumProperty
 from bpy.app.translations import pgettext_iface as tt_iface
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key
 from ..utils.ext_data import refresh_data
+from ..utils.mesh import find_mirror_indices, mirror_shape, read_key_co, write_key_co
 
 
 class Mio3SKComposerEditOperator(Mio3SKOperator):
@@ -159,7 +159,7 @@ class OBJECT_OT_mio3sk_composer_rule_remove_all(Mio3SKComposerEditOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         col = layout.column()
@@ -248,14 +248,11 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
         active_kb = obj.active_shape_key
 
         target_exts = []
-        use_mirror_copy = True
         if not self.all and not self.dependence:
             # アクティブキーのみ処理
             ext = prop_o.ext_data.get(active_kb.name)
-            if ext.composer_enabled:
+            if ext is not None and ext.composer_enabled:
                 target_exts.append(ext)
-                if ext.composer_type != "MIRROR":
-                    use_mirror_copy = False
         elif self.dependence:
             # アクティブキーと親と子を処理
             # 自分と自分が親になっているキー
@@ -296,27 +293,12 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
         # 状態を変更
         # key_blocks.foreach_set("value", [0.0] * len(key_blocks))
 
-        v_len = len(obj.data.vertices)
-        basis_kb = obj.data.shape_keys.reference_key
-
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-        basis_co = basis_co_flat.reshape(-1, 3)
+        basis_co = read_key_co(obj.data.shape_keys.reference_key)
 
         # Basisのミラーマッピング情報 (ミラーコピーを使用する場合)
         mirror_indices = None
-        if use_mirror_copy:
-            kd = kdtree.KDTree(v_len)
-            for i, co in enumerate(basis_co):
-                kd.insert(co, i)
-            kd.balance()
-            mirror_indices = np.full(v_len, -1, dtype=np.int32)
-            symm_co = Vector()
-            for i, co in enumerate(basis_co):
-                symm_co[:] = (-co[0], co[1], co[2])
-                co_find = kd.find(symm_co)
-                if co_find[2] < 0.0001:
-                    mirror_indices[i] = co_find[1]
+        if any(ext.composer_enabled and ext.composer_type == "MIRROR" for ext in target_exts):
+            mirror_indices = find_mirror_indices(basis_co)
 
         count = 0
         for ext in target_exts:
@@ -326,7 +308,7 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
             if target_kb is None:
                 continue
 
-            self.copy_shapekey(obj, key_blocks, ext, v_len, target_kb, basis_co, mirror_indices)
+            self.copy_shapekey(obj, key_blocks, ext, target_kb, basis_co, mirror_indices)
             count += 1
 
         # 状態を復元
@@ -343,7 +325,7 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
         self.print_time()
         return {"FINISHED"}
 
-    def copy_shapekey(self, obj, key_blocks, ext, v_len, target_kb, basis_co, mirror_indices):
+    def copy_shapekey(self, obj, key_blocks, ext, target_kb, basis_co, mirror_indices):
         for source_data in ext.composer_source:
             if ext.name == source_data.name:
                 continue
@@ -356,12 +338,10 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
         # 作業用キー
         buffer_kb = obj.shape_key_add(name="__MIO3SK_TMP__", from_mix=True)
 
-        buffer_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        buffer_kb.data.foreach_get("co", buffer_co_flat)
-        buffer_co = buffer_co_flat.reshape(-1, 3)
+        buffer_co = read_key_co(buffer_kb)
 
         if ext.composer_type == "MIRROR":
-            result_co = self.mirror(basis_co, buffer_co, mirror_indices)
+            result_co = mirror_shape(basis_co, buffer_co, mirror_indices)
         elif ext.composer_type in {"+X", "-X"}:
             radius = ext.composer_smoothing_radius
             x = basis_co[:, 0]
@@ -381,12 +361,11 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
                 weight = t if ext.composer_type == "+X" else (np.float32(1.0) - t)
             result_co = basis_co + (buffer_co - basis_co) * weight[:, None]
         elif ext.composer_type == "INVERT":
-            basis_co_flat = basis_co.ravel()
-            result_co = basis_co_flat - (buffer_co_flat - basis_co_flat)
+            result_co = basis_co - (buffer_co - basis_co)
         else:
             result_co = buffer_co
 
-        target_kb.data.foreach_set("co", result_co.ravel())
+        write_key_co(target_kb, result_co)
 
         obj.shape_key_remove(buffer_kb)
 
@@ -395,18 +374,6 @@ class OBJECT_OT_mio3sk_composer_apply(Mio3SKComposerEditOperator):
             if kb:
                 kb.mute = True
                 kb.vertex_group = ""
-
-    @staticmethod
-    def mirror(basis_co, target_co, mirror_indices):
-        deform = target_co - basis_co
-        mirrored_co = basis_co.copy()
-        valid_indices = mirror_indices != -1
-        if np.any(valid_indices):
-            valid_mirror_indices = mirror_indices[valid_indices]
-            mirror_deform = deform[valid_mirror_indices].copy()
-            mirror_deform[:, 0] *= -1
-            mirrored_co[valid_indices] += mirror_deform
-        return mirrored_co
 
     @staticmethod
     def store_shape_key_states(key_blocks):

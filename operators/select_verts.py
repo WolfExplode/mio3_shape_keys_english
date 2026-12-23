@@ -1,10 +1,11 @@
 import bpy
 import bmesh
-from mathutils import Vector, kdtree
+import numpy as np
 from bpy.props import BoolProperty, FloatProperty
 from bpy.app.translations import pgettext_iface as tt_iface, pgettext_rpt
 from ..utils.utils import is_local_obj, valid_shape_key
 from ..classes.operator import Mio3SKOperator
+from ..utils.mesh import NearestPoints, read_bmesh_co, set_bmesh_selection
 
 
 class MESH_OT_mio3sk_select_moved(Mio3SKOperator):
@@ -59,21 +60,13 @@ class MESH_OT_mio3sk_select_moved(Mio3SKOperator):
         basis_layer = bm.verts.layers.shape.get(basis_kb.name)
         active_layer = bm.verts.layers.shape.get(active_key.name)
 
-        threshold = self.threshold
+        delta = np.linalg.norm(read_bmesh_co(bm, basis_layer) - read_bmesh_co(bm, active_layer), axis=1)
+        selected = delta > self.threshold
         if self.invert:
-            for v in bm.verts:
-                delta = (v[basis_layer] - v[active_layer]).length
-                v.select = not delta > threshold
-        else:
-            if self.add:
-                for v in bm.verts:
-                    delta = (v[basis_layer] - v[active_layer]).length
-                    if delta > threshold:
-                        v.select = True
-            else:
-                for v in bm.verts:
-                    delta = (v[basis_layer] - v[active_layer]).length
-                    v.select = delta > threshold
+            selected = ~selected
+        elif self.add:
+            selected |= np.array([v.select for v in bm.verts], dtype=bool)
+        set_bmesh_selection(bm, selected)
 
         bm.select_flush_mode()
         bmesh.update_edit_mesh(obj.data)
@@ -127,55 +120,37 @@ class MESH_OT_mio3sk_select_asymmetry(Mio3SKOperator):
             return {"CANCELLED"}
         threshold_squared = self.threshold * self.threshold
 
-        basis_co = []
-        basis_kd = kdtree.KDTree(len(bm.verts))
-        for i, v in enumerate(bm.verts):
-            co = v[basis_layer]
-            basis_co.append(co)
-            basis_kd.insert(co, i)
-        basis_kd.balance()
+        basis_co = read_bmesh_co(bm, basis_layer).astype(np.float64)
+        active_co = read_bmesh_co(bm, active_layer).astype(np.float64)
+        flip_x = np.array((-1.0, 1.0, 1.0))
 
-        mirror_co = Vector()
-        vert_pairs = {}
-        basis_asymmetric = set()
-        processed = set()
+        mirrored_co = basis_co * flip_x
+        nearest, _ = NearestPoints(basis_co).find(mirrored_co)
+        has_pair = ((mirrored_co - basis_co[nearest]) ** 2).sum(axis=1) <= threshold_squared
 
-        for i, (v, co) in enumerate(zip(bm.verts, basis_co)):
-            if i in processed:
+        # 先に見つかったペアを優先する
+        pairs = np.full(len(basis_co), -1, dtype=np.int32)
+        basis_asymmetric = []
+        for i, (pair_idx, is_pair) in enumerate(zip(nearest.tolist(), has_pair.tolist())):
+            if pairs[i] != -1:
                 continue
-
-            mirror_co.x = -co.x
-            mirror_co.y = co.y
-            mirror_co.z = co.z
-
-            closest = basis_kd.find(mirror_co)
-            if (mirror_co - closest[0]).length_squared <= threshold_squared:
-                pair_idx = closest[1]
-                vert_pairs[i] = pair_idx
-                vert_pairs[pair_idx] = i
-                processed.add(i)
-                processed.add(pair_idx)
+            if is_pair:
+                pairs[i] = pair_idx
+                pairs[pair_idx] = i
             else:
-                basis_asymmetric.add(i)
+                basis_asymmetric.append(i)
 
-        for v in bm.verts:
-            v.select = False
-
+        selected = np.zeros(len(basis_co), dtype=bool)
         if self.include_basis:
-            for v_idx in basis_asymmetric:
-                bm.verts[v_idx].select = True
+            selected[basis_asymmetric] = True
 
-        for v_idx, mirror_idx in vert_pairs.items():
-            v1_co = bm.verts[v_idx][active_layer]
-            v2_co = bm.verts[mirror_idx][active_layer]
-
-            mirror_co.x = -v2_co.x
-            mirror_co.y = v2_co.y
-            mirror_co.z = v2_co.z
-
-            if (v1_co - mirror_co).length_squared > threshold_squared:
-                bm.verts[v_idx].select = True
-                bm.verts[mirror_idx].select = True
+        verts = np.flatnonzero(pairs != -1)
+        mirror_verts = pairs[verts]
+        difference = active_co[verts] - active_co[mirror_verts] * flip_x
+        moved = (difference**2).sum(axis=1) > threshold_squared
+        selected[verts[moved]] = True
+        selected[mirror_verts[moved]] = True
+        set_bmesh_selection(bm, selected)
 
         bm.select_flush_mode()
         bmesh.update_edit_mesh(obj.data)

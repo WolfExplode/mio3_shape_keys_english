@@ -1,7 +1,7 @@
 import bpy
-import numpy as np
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key
+from ..utils.mesh import read_key_co, write_key_co
 
 
 class OBJECT_OT_mio3sk_invert(Mio3SKOperator):
@@ -34,14 +34,8 @@ class OBJECT_OT_mio3sk_invert(Mio3SKOperator):
             return {"CANCELLED"}
 
         if obj.mode == "OBJECT":
-            v_len = len(basis_kb.data)
-            basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            basis_kb.data.foreach_get("co", basis_co_flat)
-            active_kb.data.foreach_get("co", shape_co_flat)
-            diff = shape_co_flat - basis_co_flat
-            result_co = basis_co_flat - diff
-            active_kb.data.foreach_set("co", result_co)
+            basis_co = read_key_co(basis_kb)
+            write_key_co(active_kb, basis_co - (read_key_co(active_kb) - basis_co))
             obj.data.update()
         else:
             try:

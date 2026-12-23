@@ -2,6 +2,7 @@ import bpy
 import numpy as np
 from bpy.props import BoolProperty, StringProperty, EnumProperty
 from ..classes.operator import Mio3SKOperator
+from ..utils.mesh import read_key_co
 
 
 class OBJECT_OT_mio3sk_bake_attr(Mio3SKOperator):
@@ -46,17 +47,13 @@ class OBJECT_OT_mio3sk_bake_attr(Mio3SKOperator):
         else:
             target_keys = list(key_blocks[1:])
 
-        v_len = len(obj.data.vertices)
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-
-        shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
+        basis_co_flat = read_key_co(basis_kb).ravel()
 
         for kb in target_keys:
             if kb is None or kb == basis_kb:
                 continue
 
-            kb.data.foreach_get("co", shape_co_flat)
+            shape_co_flat = read_key_co(kb).ravel()
 
             if self.delta_keys_only and not np.any(np.abs(basis_co_flat - shape_co_flat) > 0.00001):
                 continue

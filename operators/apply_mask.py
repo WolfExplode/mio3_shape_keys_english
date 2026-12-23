@@ -1,5 +1,9 @@
 import bpy
+import numpy as np
 from ..classes.operator import Mio3SKOperator
+from ..utils.mesh import read_key_co, write_key_co
+from ..utils.utils import valid_shape_key
+from .blend import vertex_group_weights
 
 
 class OBJECT_OT_mio3sk_apply_mask(Mio3SKOperator):
@@ -11,32 +15,22 @@ class OBJECT_OT_mio3sk_apply_mask(Mio3SKOperator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj is not None and obj.type == "MESH" and obj.mode == "OBJECT"
+        return obj is not None and valid_shape_key(obj) and obj.mode == "OBJECT"
 
     def execute(self, context):
         self.start_time()
 
         obj = context.active_object
-        active_shape_key_index = obj.active_shape_key_index
         active_kb = obj.active_shape_key
-        vertex_groups = obj.vertex_groups.get(active_kb.vertex_group)
-
-        if not vertex_groups:
+        weights = vertex_group_weights(obj, active_kb.vertex_group)
+        if weights is None:
             return {"CANCELLED"}
 
-        key_blocks = obj.data.shape_keys.key_blocks
-
-        for kb in key_blocks:
-            kb.value = 0.0
-        active_kb.value = 1.0
-
-        new_kb = obj.shape_key_add(name="__tmp__", from_mix=True)
-        for i in range(len(obj.data.vertices)):
-            active_kb.data[i].co = new_kb.data[i].co.copy()
-        obj.shape_key_remove(new_kb)
-
+        relative_co = read_key_co(active_kb.relative_key)
+        delta = read_key_co(active_kb) - relative_co
+        write_key_co(active_kb, relative_co + delta * weights[:, np.newaxis])
         active_kb.vertex_group = ""
-        obj.active_shape_key_index = active_shape_key_index
+        obj.data.update()
 
         self.print_time()
         return {"FINISHED"}

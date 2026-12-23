@@ -45,20 +45,25 @@ def callback_active_shape_key_index():
         temp_history.remove(active_kb_name)
     temp_history.insert(0, active_kb_name)
 
-    prop_w.select_history.clear()
-    for name in temp_history[:10]:
-        new_history = prop_w.select_history.add()
-        new_history.name = name
+    temp_history = temp_history[:10]
+    if temp_history != prop_w.select_history.keys():
+        prop_w.select_history.clear()
+        for name in temp_history:
+            new_history = prop_w.select_history.add()
+            new_history.name = name
 
     refresh_data(context, obj, check=True)
 
     # Smart PReviewの更新
     if prop_w.smart_preview and not obj.show_only_shape_key:
-        for kb in obj.data.shape_keys.key_blocks[1:]:
-            if kb.name == active_kb_name and not kb.lock_shape:
-                kb.value = 1.0
-            elif not kb.lock_shape:
-                kb.value = 0.0
+        key_blocks = obj.data.shape_keys.key_blocks
+        values = [0.0] * len(key_blocks)
+        key_blocks.foreach_get("value", values)
+        for i, name in enumerate(key_blocks.keys()):
+            value = 1.0 if name == active_kb_name else 0.0
+            # Every assignment triggers an update, only touch the keys that change
+            if i > 0 and values[i] != value and not key_blocks[i].lock_shape:
+                key_blocks[i].value = value
 
     # アクティブシェイプキーの同期
     if prefs.use_sync_active_shapekey and is_sync_collection(obj):
@@ -86,6 +91,31 @@ def callback_active_shape_key_index():
     # debug_function("🍭 {:.5f} callback_active_shape_key_index", time.time() - start_time)
 
 
+def sync_shape_key_prop(obj, prop_name, default):
+    """obj と異なる値を持つ同名キーを同期オブジェクトごとに更新する"""
+    key_blocks = obj.data.shape_keys.key_blocks
+    names = key_blocks.keys()
+    values = [default] * len(names)
+    key_blocks.foreach_get(prop_name, values)
+
+    for s_obj in obj.mio3sk.syncs.objects:
+        if s_obj.data == obj.data or not has_shape_key(s_obj) or s_obj.hide_viewport:
+            continue
+
+        sync_key_blocks = s_obj.data.shape_keys.key_blocks
+        sync_names = sync_key_blocks.keys()
+        sync_values = [default] * len(sync_names)
+        sync_key_blocks.foreach_get(prop_name, sync_values)
+        if sync_names == names and sync_values == values:
+            continue
+
+        sync_index = {name: i for i, name in enumerate(sync_names)}
+        for name, value in zip(names, values):
+            i = sync_index.get(name)
+            if i is not None and sync_values[i] != value:
+                setattr(sync_key_blocks[i], prop_name, value)
+
+
 def callback_shapekey_value():
     # debug_function("callback_shapekey_value")
     context = bpy.context
@@ -93,21 +123,7 @@ def callback_shapekey_value():
     if not is_obj(obj) or not is_sync_collection(obj):
         return
     try:
-        prop_o = obj.mio3sk
-        key_blocks = obj.data.shape_keys.key_blocks
-        source_values = {name: key.value for name, key in key_blocks.items()}
-
-        for s_obj in prop_o.syncs.objects:
-            if s_obj.data == obj.data or not has_shape_key(s_obj) or s_obj.hide_viewport:
-                continue
-
-            sync_key_blocks = s_obj.data.shape_keys.key_blocks
-            for name, value in source_values.items():
-                if name in sync_key_blocks:
-                    target_key = sync_key_blocks[name]
-                    if target_key.value != value:
-                        target_key.value = value
-                        break
+        sync_shape_key_prop(obj, "value", 0.0)
     except:
         pass
 
@@ -119,20 +135,7 @@ def callback_shapekey_mute():
     if not is_obj(obj) or not is_sync_collection(obj):
         return
     try:
-        prop_o = obj.mio3sk
-        key_blocks = obj.data.shape_keys.key_blocks
-        source_mutes = {name: key.mute for name, key in key_blocks.items()}
-
-        for s_obj in prop_o.syncs.objects:
-            if s_obj.data == obj.data or not has_shape_key(s_obj) or s_obj.hide_viewport:
-                continue
-            sync_key_blocks = s_obj.data.shape_keys.key_blocks
-            for name, mute in source_mutes.items():
-                if name in sync_key_blocks:
-                    target_key = sync_key_blocks[name]
-                    if target_key.mute != mute:
-                        target_key.mute = mute
-                        break
+        sync_shape_key_prop(obj, "mute", False)
     except:
         pass
 
@@ -163,7 +166,7 @@ def callback_rename(context, obj, old_name, new_name):
         key_blocks = obj.data.shape_keys.key_blocks
         if old_mirror_name in key_blocks and new_mirror_name not in key_blocks:
             key_blocks[old_mirror_name].name = new_mirror_name
-            rename_ext_data(context, obj, old_mirror_name, new_mirror_name)
+            rename_ext_data(context, obj, {old_mirror_name: new_mirror_name})
 
 
 def callback_name():

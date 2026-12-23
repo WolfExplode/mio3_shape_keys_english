@@ -2,14 +2,15 @@ import re
 import bpy
 import numpy as np
 import gpu
-from mathutils import Vector, kdtree
+from mathutils import Vector
 from bpy.types import Object, ShapeKey, SpaceView3D
 from bpy.props import BoolProperty, FloatProperty, EnumProperty
 from bpy.app.translations import pgettext_iface as tt_iface
 from bpy.app.translations import pgettext_rpt
 from gpu_extras.batch import batch_for_shader
 from ..classes.operator import Mio3SKOperator
-from ..utils.utils import is_local_obj, has_shape_key, valid_shape_key, move_shape_key_below, clear_shape_keys_selection
+from ..utils.utils import is_local_obj, has_shape_key, valid_shape_key, move_shape_key_below, move_shape_key_to, reorder_shape_keys, get_index_below
+from ..utils.mesh import find_mirror_indices, mirror_shape, read_key_co, write_key_co
 from ..utils.ext_data import refresh_data, add_ext_data, copy_ext_info, create_composer_rule
 from ..utils.mirror import get_mirror_name, parse_side_name
 
@@ -46,6 +47,7 @@ class OBJECT_OT_mio3sk_duplicate(Mio3SKOperator):
         move_idx = len(key_blocks)
 
         new_kb = obj.shape_key_add(name="__tmp__", from_mix=False)
+        new_kb.value = 0.0  # 5.0 以降は 1.0 で追加される
         new_kb.slider_max = 10.0
         new_kb.slider_min = active_kb.slider_min
         new_kb.slider_max = active_kb.slider_max
@@ -62,10 +64,7 @@ class OBJECT_OT_mio3sk_duplicate(Mio3SKOperator):
             base_name = "{} copy".format(active_kb.name)
             new_kb.name = self.get_unique_copy_name(key_blocks.keys(), base_name)
 
-        v_len = len(active_kb.data)
-        co_flat = np.empty(v_len * 3, dtype=np.float32)
-        active_kb.data.foreach_get("co", co_flat)
-        new_kb.data.foreach_set("co", co_flat)
+        write_key_co(new_kb, read_key_co(active_kb))
 
         refresh_data(context, obj, check=True)
         move_shape_key_below(obj, key_blocks.find(active_kb.name), move_idx)
@@ -194,7 +193,7 @@ class OBJECT_OT_mio3sk_generate_lr(Mio3SKOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         col = layout.column(heading="Mode")
@@ -218,7 +217,10 @@ class OBJECT_OT_mio3sk_generate_lr(Mio3SKOperator):
         key_names = key_blocks.keys()
         before_len = len(key_names)
 
-        selected_names = self.get_selected_names(obj, self.mode, sort=True)
+        basis_name = obj.data.shape_keys.reference_key.name
+        selected_names = [name for name in self.get_selected_names(obj, self.mode, sort=True) if name != basis_name]
+        if not selected_names:
+            return {"CANCELLED"}
 
         for name in selected_names:
             new_kb_l, new_kb_r = self.create_shape_key(context, obj, key_blocks, name)
@@ -229,18 +231,7 @@ class OBJECT_OT_mio3sk_generate_lr(Mio3SKOperator):
             key_names.insert(key_names.index(name) + 2, new_kb_r.name)
 
         if len(key_names) != before_len:
-            clear_shape_keys_selection(key_blocks)
-
-            first_idx = key_names.index(selected_names[0])
-            sorded_names = key_names[first_idx:]
-            wm = context.window_manager
-            wm.progress_begin(0, len(sorded_names))
-            for i, key in enumerate(sorded_names):
-                idx = key_blocks.find(key)
-                obj.active_shape_key_index = idx
-                bpy.ops.object.shape_key_move(type="BOTTOM")
-                wm.progress_update(i)
-            wm.progress_end()
+            reorder_shape_keys(obj, key_names[key_names.index(selected_names[0]) :])
 
         if self.remove_source:
             if self.mode == "ACTIVE":
@@ -267,18 +258,10 @@ class OBJECT_OT_mio3sk_generate_lr(Mio3SKOperator):
         new_kb_l = obj.shape_key_add(name="{}{}".format(active_kb.name, "_L"), from_mix=False)
         new_kb_r = obj.shape_key_add(name="{}{}".format(active_kb.name, "_R"), from_mix=False)
 
-        basis_key = obj.data.shape_keys.reference_key
-        v_len = len(obj.data.vertices)
+        new_kb_l.value = new_kb_r.value = 0.0  # 5.0 以降は 1.0 で追加される
 
-        basis_co = np.empty(v_len * 3, dtype=np.float32)
-        basis_key.data.foreach_get("co", basis_co)
-        basis_co = basis_co.reshape(-1, 3)
-
-        shape_co = np.empty(v_len * 3, dtype=np.float32)
-        active_kb.data.foreach_get("co", shape_co)
-        shape_co = shape_co.reshape(-1, 3)
-
-        deform = shape_co - basis_co
+        basis_co = read_key_co(obj.data.shape_keys.reference_key)
+        deform = read_key_co(active_kb) - basis_co
         radius = self.smoothing_radius
         x = basis_co[:, 0]
         if radius <= 0.0:
@@ -297,10 +280,10 @@ class OBJECT_OT_mio3sk_generate_lr(Mio3SKOperator):
 
         new_co_l = basis_co + deform * weight_l[:, None]
         new_co_r = basis_co + deform * weight_r[:, None]
-        new_kb_l.data.foreach_set("co", new_co_l.ravel())
-        new_kb_r.data.foreach_set("co", new_co_r.ravel())
+        write_key_co(new_kb_l, new_co_l)
+        write_key_co(new_kb_r, new_co_r)
 
-        add_ext_data(obj, {new_kb_l.name, new_kb_r.name})
+        add_ext_data(obj, [new_kb_l.name, new_kb_r.name])
 
         ext_l = prop_o.ext_data.get(new_kb_l.name)
         ext_r = prop_o.ext_data.get(new_kb_r.name)
@@ -364,7 +347,7 @@ class OBJECT_OT_mio3sk_generate_opposite(Mio3SKOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         col = layout.column(heading="Mode")
@@ -386,11 +369,16 @@ class OBJECT_OT_mio3sk_generate_opposite(Mio3SKOperator):
 
         selected_names = self.get_selected_names(obj, self.mode, sort=True)
 
+        basis_co = read_key_co(basis_kb)
+        mirror_indices = None
         for name in selected_names:
-            mirror_name = self.create_shape_key(context, obj, basis_kb, key_blocks, name)
-            if mirror_name is None:
+            mirror_name = get_mirror_name(name)
+            if not mirror_name or mirror_name == name or mirror_name in key_blocks:
                 continue
 
+            if mirror_indices is None:
+                mirror_indices = find_mirror_indices(basis_co)
+            mirror_name = self.create_shape_key(obj, key_blocks, name, mirror_name, basis_co, mirror_indices)
             key_names.insert(key_names.index(name) + 1, mirror_name)
 
             # 1つの場合
@@ -400,18 +388,7 @@ class OBJECT_OT_mio3sk_generate_opposite(Mio3SKOperator):
 
         # 複数ある場合
         if len(selected_names) > 1 and len(key_names) != before_len:
-            clear_shape_keys_selection(key_blocks)
-
-            first_idx = key_names.index(selected_names[0])
-            sorded_names = key_names[first_idx:]
-            wm = context.window_manager
-            wm.progress_begin(0, len(sorded_names))
-            for i, key in enumerate(sorded_names):
-                idx = key_blocks.find(key)
-                obj.active_shape_key_index = idx
-                bpy.ops.object.shape_key_move(type="BOTTOM")
-                wm.progress_update(i)
-            wm.progress_end()
+            reorder_shape_keys(obj, key_names[key_names.index(selected_names[0]) :])
 
         obj.active_shape_key_index = key_blocks.find(active_kb.name)
 
@@ -420,52 +397,11 @@ class OBJECT_OT_mio3sk_generate_opposite(Mio3SKOperator):
         self.print_time()
         return {"FINISHED"}
 
-    def create_shape_key(self, context, obj: Object, basis_kb: ShapeKey, key_blocks, name):
+    def create_shape_key(self, obj: Object, key_blocks, name, mirror_name, basis_co, mirror_indices):
         active_kb: ShapeKey = key_blocks[name]
-        active_name = name
-
-        mirror_name = get_mirror_name(active_name)
-        if not mirror_name or mirror_name == active_name:
-            return None
-
-        if mirror_name in key_blocks:
-            return None
-
         new_kb = obj.shape_key_add(name=mirror_name, from_mix=False)
-
-        v_len = len(obj.data.vertices)
-
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-        basis_co = basis_co_flat.reshape(-1, 3)
-
-        kd = kdtree.KDTree(v_len)
-        for i, co in enumerate(basis_co):
-            kd.insert(co, i)
-        kd.balance()
-        mirror_indices = np.full(v_len, -1, dtype=np.int32)
-        symm_co = Vector()
-        for i, co in enumerate(basis_co):
-            symm_co[:] = (-co[0], co[1], co[2])
-            co_find = kd.find(symm_co)
-            if co_find[2] < 0.0001:
-                mirror_indices[i] = co_find[1]
-
-        shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        active_kb.data.foreach_get("co", shape_co_flat)
-        shape_co = shape_co_flat.reshape(-1, 3)
-        deform = shape_co - basis_co
-
-        new_co = basis_co.copy()
-        for i in range(v_len):
-            if mirror_indices[i] != -1:
-                mirror_idx = mirror_indices[i]
-                mirror_deform = deform[mirror_idx].copy()
-                mirror_deform[0] *= -1
-                new_co[i] += mirror_deform
-
-        new_co = new_co.reshape(-1)
-        new_kb.data.foreach_set("co", new_co)
+        new_kb.value = 0.0  # 5.0 以降は 1.0 で追加される
+        write_key_co(new_kb, mirror_shape(basis_co, read_key_co(active_kb), mirror_indices))
 
         add_ext_data(obj, {new_kb.name})  # extを作る
 
@@ -517,8 +453,7 @@ class OBJECT_OT_mio3sk_merge_lr(Mio3SKOperator):
             if merged_kb:
                 created_pairs.append((merged_kb.name, l_name, r_name))
 
-        for merged_name, l_name, r_name in created_pairs:
-            self.move_to_appropriate_position(obj, key_blocks, merged_name, l_name, r_name)
+        self.move_to_appropriate_positions(obj, key_blocks, created_pairs)
 
         refresh_data(context, obj, check=True, group=True, filter=True)
         self.print_time()
@@ -580,35 +515,15 @@ class OBJECT_OT_mio3sk_merge_lr(Mio3SKOperator):
             return None
 
         merged_kb = obj.shape_key_add(name=base_name, from_mix=False)
+        merged_kb.value = 0.0  # 5.0 以降は 1.0 で追加される
 
-        basis_key = obj.data.shape_keys.reference_key
-        v_len = len(obj.data.vertices)
+        basis_co = read_key_co(obj.data.shape_keys.reference_key)
+        l_co = read_key_co(l_kb)
+        r_co = read_key_co(r_kb)
 
-        basis_co = np.empty(v_len * 3, dtype=np.float32)
-        basis_key.data.foreach_get("co", basis_co)
-        basis_co = basis_co.reshape(-1, 3)
-
-        l_co = np.empty(v_len * 3, dtype=np.float32)
-        l_kb.data.foreach_get("co", l_co)
-        l_co = l_co.reshape(-1, 3)
-
-        r_co = np.empty(v_len * 3, dtype=np.float32)
-        r_kb.data.foreach_get("co", r_co)
-        r_co = r_co.reshape(-1, 3)
-
-        merged_co = basis_co.copy()
-        for i in range(v_len):
-            x = basis_co[i, 0]
-            if x > 0:
-                merged_co[i] = l_co[i]
-            elif x < 0:
-                merged_co[i] = r_co[i]
-            else:
-                l_delta = l_co[i] - basis_co[i]
-                r_delta = r_co[i] - basis_co[i]
-                merged_co[i] = basis_co[i] + (l_delta + r_delta)
-
-        merged_kb.data.foreach_set("co", merged_co.ravel())
+        x = basis_co[:, :1]
+        center_co = basis_co + ((l_co - basis_co) + (r_co - basis_co))
+        write_key_co(merged_kb, np.where(x > 0, l_co, np.where(x < 0, r_co, center_co)))
 
         l_kb.value = 0.0
         r_kb.value = 0.0
@@ -617,16 +532,25 @@ class OBJECT_OT_mio3sk_merge_lr(Mio3SKOperator):
 
         return merged_kb
 
-    def move_to_appropriate_position(self, obj, key_blocks, merged_name, l_name, r_name):
-        """統合シェイプキーを移動"""
-        merged_idx = key_blocks.find(merged_name)
-        if merged_idx == -1:
+    def move_to_appropriate_positions(self, obj, key_blocks, created_pairs):
+        """統合シェイプキーをペアの直前に移動"""
+        names = key_blocks.keys()
+        active_name = None
+        for merged_name, l_name, r_name in created_pairs:
+            merged_idx = names.index(merged_name)
+            target_idx = min(names.index(l_name), names.index(r_name))
+            destination = get_index_below(len(names), target_idx - 1, merged_idx)
+            if destination is not None:
+                names.insert(destination, names.pop(merged_idx))
+                active_name = merged_name
+
+        if len(created_pairs) == 1 and active_name is not None:
+            move_shape_key_to(obj, key_blocks.find(active_name), names.index(active_name))
             return
 
-        target_idx = min([idx for idx in [key_blocks.find(l_name), key_blocks.find(r_name)] if idx != -1])
-
-        if target_idx != -1:
-            move_shape_key_below(obj, target_idx - 1, merged_idx)
+        reorder_shape_keys(obj, names[1:])
+        if active_name is not None:
+            obj.active_shape_key_index = key_blocks.find(active_name)
 
 
 classes = [

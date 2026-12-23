@@ -72,16 +72,16 @@ def check_update(context: Context, obj: Object, callback_rename=None):
         if set(rename_keys.keys()) == set(rename_keys.values()):
             return latest_key_names  # 移動のみ
 
-        for old_name, new_name in rename_keys.items():
-            # debug_function("[🍇RENAME] <{}> Shapekey {} -> {}", [obj.name, old_name, new_name])
-            rename_ext_data(context, obj, old_name, new_name)
-            if callback_rename:
+        # debug_function("[🍇RENAME] <{}> Shapekey {}", [obj.name, rename_keys])
+        rename_ext_data(context, obj, rename_keys)
+        if callback_rename:
+            for old_name, new_name in rename_keys.items():
                 callback_rename(context, obj, old_name, new_name)
 
     elif added_keys or removed_keys:
         if added_keys:
             debug_function("[🍏ADD] <{}> Shapekey {}", [obj.name, added_keys])
-            add_ext_data(obj, added_keys)
+            add_ext_data(obj, [name for name in latest_key_names if name in added_keys])
         if removed_keys:
             debug_function("[🍎REMOVE] <{}> Shapekey {}", [obj.name, removed_keys])
             remove_ext_data(obj, removed_keys)
@@ -93,7 +93,7 @@ def check_update(context: Context, obj: Object, callback_rename=None):
 def add_ext_data(obj: Object, added_keys):
     """拡張データリストに足りない項目を追加"""
     prop_o = obj.mio3sk
-    ext_data_key_names = prop_o.ext_data.keys()
+    ext_data_key_names = set(prop_o.ext_data.keys())
     for name in added_keys:
         if name not in ext_data_key_names:
             item = prop_o.ext_data.add()
@@ -103,19 +103,20 @@ def add_ext_data(obj: Object, added_keys):
 def remove_ext_data(obj: Object, removed_keys):
     """拡張データリストから余分な項目を削除"""
     prop_o = obj.mio3sk
-    for i in range(len(prop_o.ext_data) - 1, -1, -1):
-        if prop_o.ext_data[i].name in removed_keys:
+    names = prop_o.ext_data.keys()
+    for i in range(len(names) - 1, -1, -1):
+        if names[i] in removed_keys:
             prop_o.ext_data.remove(i)
 
 
-def rename_ext_data(context: Context, obj: Object, old_name, new_name):
+def rename_ext_data(context: Context, obj: Object, rename_keys: dict[str, str]):
     """拡張プロパティで使用している名前の更新 拡張データ名、ソース元、プリセット、グループ"""
-    # debug_function("  🍊rename_ext_data <{}> {} -> {}", [obj.name, old_name, new_name])
+    # debug_function("  🍊rename_ext_data <{}> {}", [obj.name, rename_keys])
     prop_s = context.scene.mio3sk
     prefix = ("---", "===") if prop_s.use_group_prefix == "AUTO" else prop_s.group_prefix
     for ext in obj.mio3sk.ext_data:
         # ext自体を更新
-        if ext.name == old_name:
+        if new_name := rename_keys.get(ext.name):
             ext.name = new_name
             if prop_s.use_group_prefix != "NONE":
                 ext["is_group"] = new_name.startswith(prefix)
@@ -123,16 +124,16 @@ def rename_ext_data(context: Context, obj: Object, old_name, new_name):
 
         # コンポジションのソースになってる名前を更新
         for item in ext.composer_source:
-            if item.name == old_name:
+            if new_name := rename_keys.get(item.name):
                 item["name"] = new_name
 
     for preset in obj.mio3sk.preset_list:
         for item in preset.shape_keys:
-            if item.name == old_name:
+            if new_name := rename_keys.get(item.name):
                 item["name"] = new_name
 
     for group in obj.mio3sk.groups:
-        if group.name == old_name:
+        if new_name := rename_keys.get(group.name):
             group["name"] = new_name
             group["label"] = new_name.strip("=-+*#~@★ ")
 
@@ -143,41 +144,61 @@ def refresh_group_data(context: Context, obj: Object):
     prop_o = obj.mio3sk
     ext_data = prop_o.ext_data
     prop_s = context.scene.mio3sk
-    key_blocks = obj.data.shape_keys.key_blocks
 
     use_prefix = prop_s.use_group_prefix
     prefix = ("---", "===") if use_prefix == "AUTO" else prop_s.group_prefix
 
+    # プロパティは一括で読み書きする（1件ずつのアクセスは遅い）
+    names = ext_data.keys()
+    len_ext = len(names)
+    is_group = get_ext_values(ext_data, "is_group", False)
+    group_len = get_ext_values(ext_data, "group_len", 0)
+    colors = [0.0] * (len_ext * 3)
+    ext_data.foreach_get("group_color", colors)
+    old_values = (is_group[:], group_len[:], colors[:])
+
+    ext_index = {name: i for i, name in zip(range(len_ext - 1, -1, -1), reversed(names))}
+
     current = None
-    groups = {}
+    groups = []
     # ※ key_blocksはキー順に処理するため
-    for kb in key_blocks[1:]:
-        ext = ext_data.get(kb.name)
-        if ext is None:
+    for name in obj.data.shape_keys.key_blocks.keys()[1:]:
+        i = ext_index.get(name)
+        if i is None:
             continue
 
         if use_prefix != "NONE":
-            ext["is_group"] = ext.name.startswith(prefix)
+            is_group[i] = name.startswith(prefix)
 
-        if ext.is_group:
-            current = ext
-            groups.setdefault(ext.name, [ext, 0])
+        if is_group[i]:
+            current = i
+            groups.append(i)
+            group_len[i] = 0
             continue
 
-        ext["group_color"] = current.group_color if current else LABEL_COLOR_DEFAULT
+        if current is None:
+            colors[i * 3 : i * 3 + 3] = LABEL_COLOR_DEFAULT
+        else:
+            colors[i * 3 : i * 3 + 3] = colors[current * 3 : current * 3 + 3]
+            group_len[current] += 1
 
-        if current:
-            group = groups.get(current.name)
-            if group:
-                group[1] += 1
+    for prop_name, old, new in zip(("is_group", "group_len", "group_color"), old_values, (is_group, group_len, colors)):
+        if old != new:
+            ext_data.foreach_set(prop_name, new)
 
-    prop_o.groups.clear()
-    for head_name, (ext, count) in groups.items():
-        if ext and ext.is_group:
-            ext["group_len"] = count
+    labels = [(names[i], names[i].strip("=-+*#~")) for i in groups]
+    if labels != [(group.name, group.label) for group in prop_o.groups]:
+        prop_o.groups.clear()
+        for name, label in labels:
             group = prop_o.groups.add()
-            group.name = head_name
-            group.label = ext.name.strip("=-+*#~")
+            group.name = name
+            group.label = label
+
+
+def get_ext_values(ext_data, prop_name, default):
+    values = [default] * len(ext_data)
+    ext_data.foreach_get(prop_name, values)
+    return values
 
 
 def refresh_tag_data(context: Context, obj: Object):
@@ -210,127 +231,85 @@ def refresh_filter_flag(context: Context, obj: Object):
     prop_w = context.window_manager.mio3sk
 
     ext_data = prop_o.ext_data
-    len_ext = len(ext_data)
-
-    ext_data.foreach_set("filter_flag", (False,) * len_ext)
+    names = ext_data.keys()
+    selects = get_ext_values(ext_data, "select", False)
+    is_group = get_ext_values(ext_data, "is_group", False)
+    is_close = get_ext_values(ext_data, "is_group_close", False)
+    is_active = get_ext_values(ext_data, "is_group_active", False)
 
     basis_name = shape_keys.reference_key.name
+    key_names = key_blocks.keys()
 
     filter_select = prop_o.filter_select
-    filter_used = prop_o.filter_used
-    name_filter = prop_o.filter_name
-    name_filter = name_filter.lower() if name_filter else None
-    search_active = bool(name_filter)
+    name_filter = prop_o.filter_name.lower()
+
+    used_names = None
+    if prop_o.filter_used:
+        values = [0.0] * len(key_names)
+        key_blocks.foreach_get("value", values)
+        used_names = {name for name, value in zip(key_names, values) if value != 0.0}
 
     active_tags = None
     if prop_o.use_tags and prop_o.tag_list:
         active_tags = [t.name for t in prop_o.tag_list if t.active]
-        if not active_tags:
-            active_tags = None
-
-    filter_type = prop_w.tag_filter_type
+    match_tags = all if prop_w.tag_filter_type == "AND" else any
     filter_invert = prop_w.tag_filter_invert
 
-    ext_by_name = {ext.name: ext for ext in ext_data}
+    matched_names = {name for name in names if name_filter in name.lower()} if name_filter else set()
 
-    # Build shape-key -> parent-group map for search expansion.
-    parent_group_by_name = {}
-    current_group_name = None
-    for kb in key_blocks[1:]:
-        ext = ext_by_name.get(kb.name)
-        if not ext:
+    # キー順のグループ [ヘッダー（未分類は None）, メンバー...]
+    ext_index = {name: i for i, name in enumerate(names)}
+    groups = [[None]]
+    for name in key_names[1:]:
+        i = ext_index.get(name)
+        if i is None:
             continue
-        if ext.is_group:
-            current_group_name = ext.name
-            parent_group_by_name[ext.name] = ext.name
+        if is_group[i]:
+            groups.append([i])
         else:
-            parent_group_by_name[ext.name] = current_group_name
+            groups[-1].append(i)
 
-    # Track search matches and their parent groups so matched groups can be auto-expanded.
-    matched_names = set()
-    matched_group_names = set()
-    if search_active:
-        for ext in ext_data:
-            name = ext.name
-            if name == basis_name:
-                continue
-            if name_filter in name.lower():
-                matched_names.add(name)
-                parent_name = parent_group_by_name.get(name)
-                if parent_name:
-                    matched_group_names.add(parent_name)
-
-    group_active = any(item.is_group_active for item in prop_o.ext_data if item.is_group)
     # グループの開閉フラグ
-    hide_names = set()
-    current_hide = group_active if True else False
-    for kb in key_blocks[1:]:
-        ext = ext_by_name.get(kb.name)
-        if not ext:
-            continue
-
-        # is_group_close なら非表示。
-        # group_active がTrueのときは is_group_active なグループだけ表示し、それ以外のヘッダーも含めて非表示。
-        if ext.is_group:
-            force_open = search_active and ext.name in matched_group_names
+    # Groups with a search match are always expanded.
+    group_active = any(group and active for group, active in zip(is_group, is_active))
+    hidden = set()
+    matched_group_names = set()
+    for head, *members in groups:
+        if head is None:
             if group_active:
-                if not ext.is_group_active and not force_open:
-                    hide_names.add(ext.name)  # 非アクティブなグループヘッダーも隠す
-                    current_hide = True
-                else:
-                    current_hide = False if force_open else ext.is_group_close
-            else:
-                current_hide = False if force_open else ext.is_group_close
-        else:
-            if current_hide:
-                hide_names.add(ext.name)
+                hidden.update(members)
+            continue
 
-    for ext in ext_data:
-        name = ext.name
+        if name_filter and any(names[i] in matched_names and names[i] != basis_name for i in (head, *members)):
+            matched_group_names.add(names[head])
+        elif group_active and not is_active[head]:
+            # group_active がTrueのときは is_group_active なグループだけ表示し、それ以外のヘッダーも含めて非表示。
+            hidden.add(head)
+            hidden.update(members)
+        elif is_close[head]:
+            hidden.update(members)
+
+    flags = []
+    for i, (name, ext) in enumerate(zip(names, ext_data)):
         if name == basis_name:
-            continue
-
-        # グループ非表示
-        if name in hide_names:
-            ext.filter_flag = True
-            continue
-
-        # 選択フィルター
-        if filter_select and not ext.select:
-            ext.filter_flag = True
-            continue
-
-        if filter_used:
-            kb = key_blocks.get(name)
-            if kb.value == 0.0 and not ext.is_group:
-                ext.filter_flag = True
-                continue
-
-        # 名前フィルター
-        if name_filter and (name_filter not in name.lower()) and (name not in matched_group_names):
-            ext.filter_flag = True
-            continue
-
-        # タグフィルター
-        if active_tags:
+            flag = False
+        elif i in hidden:  # グループ非表示
+            flag = True
+        elif filter_select and not selects[i]:  # 選択フィルター
+            flag = True
+        elif used_names is not None and name not in used_names and not is_group[i]:
+            flag = True
+        elif name_filter and name not in matched_names and name not in matched_group_names:  # 名前フィルター
+            flag = True
+        elif active_tags:  # タグフィルター
             tags = ext.tags
-            if filter_type == "AND":
-                ok = True
-                for t in active_tags:
-                    if t not in tags:
-                        ok = False
-                        break
-            else:
-                ok = False
-                for t in active_tags:
-                    if t in tags:
-                        ok = True
-                        break
+            matched = match_tags([tag in tags for tag in active_tags])
+            flag = matched if filter_invert else not matched
+        else:
+            flag = False
+        flags.append(flag)
 
-            flag = not ok
-            if filter_invert:
-                flag = not flag
-            ext.filter_flag = flag
+    ext_data.foreach_set("filter_flag", flags)
 
     refresh_ui_select(obj)
 

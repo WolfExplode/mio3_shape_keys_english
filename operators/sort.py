@@ -2,7 +2,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
-from ..utils.utils import is_local_obj, has_shape_key, clear_shape_keys_selection
+from ..utils.utils import is_local_obj, has_shape_key, reorder_shape_keys
 from ..utils.ext_data import get_key_groups, get_group_ext, refresh_data
 
 
@@ -118,8 +118,9 @@ class OBJECT_OT_mio3sk_sort(Mio3SKOperator):
                 return {"CANCELLED"}
             source_names = [kb.name for kb in source_obj.data.shape_keys.key_blocks[1:]]
             target_names = [kb.name for kb in key_blocks[1:]]
-            matched = [name for name in source_names if name in target_names]
-            unmatched = sorted([name for name in target_names if name not in source_names], key=str.lower)
+            source_set, target_set = set(source_names), set(target_names)
+            matched = [name for name in source_names if name in target_set]
+            unmatched = sorted([name for name in target_names if name not in source_set], key=str.lower)
             sorted_names = matched + unmatched
         elif self.method == "GROUP" and self.use_group:
             sorted_names = self.get_group_sort_names(obj)
@@ -133,14 +134,7 @@ class OBJECT_OT_mio3sk_sort(Mio3SKOperator):
         if sorted_names is None:
             return {"CANCELLED"}
 
-        clear_shape_keys_selection(key_blocks)
-
-        current_key_name = obj.active_shape_key.name
-        for key in sorted_names:
-            idx = key_blocks.find(key)
-            obj.active_shape_key_index = idx
-            bpy.ops.object.shape_key_move(type="BOTTOM")
-        obj.active_shape_key_index = key_blocks.find(current_key_name)
+        reorder_shape_keys(obj, sorted_names)
 
         prop_w.sort_source = None
         refresh_data(context, obj, check=True, group=True, filter=True)

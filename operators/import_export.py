@@ -458,7 +458,7 @@ class OBJECT_OT_mio3sk_output_shape_keys(Mio3SKOperator):
     def execute(self, context):
         obj = context.active_object
         if obj is None or not has_shape_key(obj):
-            return
+            return {"CANCELLED"}
 
         if len(obj.data.shape_keys.key_blocks) <= 1:
             return {"CANCELLED"}
@@ -492,7 +492,7 @@ class OBJECT_OT_mio3sk_output_shape_keys(Mio3SKOperator):
                     lines.append("{}".format(kb.name))
             else:
                 if self.print_no:
-                    lines.append("{}{sep}".format(i, kb.name, sep=separator))
+                    lines.append("{}{sep}{}".format(i, kb.name, sep=separator))
                 else:
                     lines.append(kb.name)
 

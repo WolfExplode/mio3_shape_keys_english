@@ -3,7 +3,7 @@ import json
 from bpy.props import StringProperty, EnumProperty
 from bpy.app.translations import pgettext_iface as tt_iface
 from ..classes.operator import Mio3SKOperator, Mio3SKGlobalOperator
-from ..utils.ext_data import clear_filter, refresh_data
+from ..utils.ext_data import add_ext_data, clear_filter, refresh_data, remove_ext_data
 from ..utils.utils import has_shape_key, valid_shape_key, is_sync_collection
 
 
@@ -70,18 +70,8 @@ class OBJECT_OT_mio3sk_refresh_ext_data(Mio3SKGlobalOperator):
 
                 # checkのstoreと無関係に強制クリーンアップ
                 latest_key_names = obj.data.shape_keys.key_blocks.keys()
-                ext_data_key_names = prop_o.ext_data.keys()
-
-                # キーの削除
-                for i in range(len(prop_o.ext_data) - 1, -1, -1):
-                    if prop_o.ext_data[i].name not in latest_key_names:
-                        prop_o.ext_data.remove(i)
-
-                # キーの追加
-                for name in latest_key_names:
-                    if name not in ext_data_key_names:
-                        item = prop_o.ext_data.add()
-                        item.name = name
+                remove_ext_data(obj, set(prop_o.ext_data.keys()) - set(latest_key_names))
+                add_ext_data(obj, latest_key_names)
 
                 refresh_data(context, obj, group=True, composer=True, tag=True, filter=True)
 
@@ -309,10 +299,10 @@ class OBJECT_OT_mio3sk_keyframe(Mio3SKOperator):
             if self.action == "ADD":
                 kb.keyframe_insert("value")
             else:
-                if obj.data.shape_keys.animation_data and obj.data.shape_keys.animation_data.action:
-                    fcurve = obj.data.shape_keys.animation_data.action.fcurves.find(f'key_blocks["{ext.name}"].value')
-                    if fcurve:
-                        kb.keyframe_delete("value")
+                try:
+                    kb.keyframe_delete("value")
+                except (RuntimeError, TypeError):
+                    pass  # アニメーションがない
 
         obj.data.update()
         return {"FINISHED"}

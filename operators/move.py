@@ -1,7 +1,14 @@
 import bpy
 from bpy.props import EnumProperty, IntProperty
 from ..classes.operator import Mio3SKOperator
-from ..utils.utils import is_local_obj, valid_shape_key, move_shape_key_below, clear_shape_keys_selection
+from ..utils.utils import (
+    is_local_obj,
+    valid_shape_key,
+    move_shape_key_below,
+    move_shape_key_to,
+    clear_shape_keys_selection,
+    reorder_shape_keys,
+)
 from ..utils.ext_data import refresh_data, get_key_groups
 
 
@@ -46,17 +53,14 @@ class OBJECT_OT_mio3sk_move(Mio3SKOperator):
 
         if self.type in {"TOP", "BOTTOM"}:
             bpy.ops.object.shape_key_move(type=self.type)
-        elif self.type == "UP":
-            for _ in range(self.move):
-                if obj.active_shape_key_index <= 1:
-                    break
-                bpy.ops.object.shape_key_move(type=self.type)
         else:
-            count = len(obj.data.shape_keys.key_blocks)
-            for _ in range(self.move):
-                if obj.active_shape_key_index + 1 >= count:
-                    break
-                bpy.ops.object.shape_key_move(type=self.type)
+            index = obj.active_shape_key_index
+            if self.type == "UP":
+                destination = min(index, max(1, index - self.move))
+            else:
+                destination = min(len(key_blocks) - 1, index + self.move)
+            if index > 0:
+                move_shape_key_to(obj, index, destination)
 
         refresh_data(context, obj, check=True, group=True, filter=True)
         return {"FINISHED"}
@@ -78,22 +82,20 @@ class OBJECT_OT_mio3sk_move_below(Mio3SKOperator):
         obj = context.active_object
         key_blocks = obj.data.shape_keys.key_blocks
         active_kb = obj.active_shape_key
-        selected_names = self.get_selected_names(obj)
+        selected_names = [name for name in self.get_selected_names(obj) if name != active_kb.name]
+        if not selected_names:
+            return {"CANCELLED"}
 
         if len(selected_names) == 1:
             anchor_idx = key_blocks.find(active_kb.name)
             move_idx = key_blocks.find(selected_names[0])
             move_shape_key_below(obj, anchor_idx, move_idx)
         else:
-            clear_shape_keys_selection(key_blocks)
-
-            remaining = [name for name in key_blocks.keys() if name not in selected_names]
+            selected_set = set(selected_names)
+            remaining = [name for name in key_blocks.keys() if name not in selected_set]
             active_index = remaining.index(active_kb.name)
             sorted_names = remaining[active_index:1] + selected_names + remaining[active_index + 1 :]
-            for i, key in enumerate(sorted_names):
-                idx = key_blocks.find(key)
-                obj.active_shape_key_index = idx
-                bpy.ops.object.shape_key_move(type="BOTTOM")
+            reorder_shape_keys(obj, sorted_names)
 
         obj.active_shape_key_index = key_blocks.find(active_kb.name)
         refresh_data(context, obj, check=True, group=True, filter=True)
@@ -140,19 +142,7 @@ class OBJECT_OT_mio3sk_move_group(Mio3SKOperator):
         else:
             return {"CANCELLED"}
 
-        current_key_name = obj.active_shape_key.name
-
-        clear_shape_keys_selection(key_blocks)
-
-        wm = context.window_manager
-        wm.progress_begin(0, len(sorted_names))
-        for i, key in enumerate(sorted_names):
-            idx = key_blocks.find(key)
-            obj.active_shape_key_index = idx
-            bpy.ops.object.shape_key_move(type="BOTTOM")
-            wm.progress_update(i)
-        wm.progress_end()
-        obj.active_shape_key_index = key_blocks.find(current_key_name)
+        reorder_shape_keys(obj, sorted_names)
 
         refresh_data(context, obj, check=True, group=True, filter=True)
         return {"FINISHED"}

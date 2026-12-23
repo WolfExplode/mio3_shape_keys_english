@@ -4,7 +4,7 @@ from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy.app.translations import pgettext_rpt
 from ..utils.utils import has_shape_key, is_local_obj, valid_shape_key, is_sync_collection
 from ..classes.operator import Mio3SKOperator
-from ..utils.ext_data import rename_ext_data, refresh_data
+from ..utils.ext_data import refresh_data
 
 
 class OBJECT_OT_mio3sk_replace(Mio3SKOperator):
@@ -81,8 +81,7 @@ class OBJECT_OT_mio3sk_replace(Mio3SKOperator):
             for key in key_blocks[1:]:
                 new_name = self.rep_name(key.name, rename_search, rename_replace, self.use_regex)
                 if key.name != new_name and new_name not in key_blocks:
-                    key.name = new_name
-                    rename_ext_data(context, ob, key.name, new_name)
+                    key.name = new_name  # 拡張データは refresh_data で同期される
                 else:
                     if key.name != new_name:
                         self.report(

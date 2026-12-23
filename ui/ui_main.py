@@ -1,10 +1,42 @@
 import bpy
-from bpy.types import UIList, UI_UL_list
+from bpy.types import Operator, UIList, UI_UL_list
 from bpy.app.translations import pgettext
 from bpy.app.translations import pgettext_iface as tt_iface
 from ..icons import icons
 from ..classes.operator import Mio3SKPanel
 from ..utils.utils import is_obj, is_allow_type, has_shape_key
+
+
+class OBJECT_OT_mio3sk_show_active(Operator):
+    bl_idname = "object.mio3sk_show_active"
+    bl_label = "Show Active Shape Key"
+    bl_description = "Scroll the Mio3 shape key list to the active shape key"
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.object
+        return (
+            context.area is not None
+            and context.area.type == "PROPERTIES"
+            and context.region is not None
+            and context.region.type == "WINDOW"
+            and context.space_data.context == "DATA"
+            and is_obj(obj)
+            and is_allow_type(obj)
+            and obj.active_shape_key is not None
+        )
+
+    def execute(self, context):
+        obj = context.object
+        ext = obj.mio3sk.ext_data.get(obj.active_shape_key.name)
+        if ext and ext.filter_flag:
+            self.report({"INFO"}, "The active shape key is hidden by the current filters or groups")
+            return {"CANCELLED"}
+
+        region = context.region
+        MIO3SK_UL_shape_keys.scroll_request = (region.as_pointer(), obj.session_uid, obj.active_shape_key_index)
+        region.tag_redraw()
+        return {"FINISHED"}
 
 
 class MIO3SK_PT_main(Mio3SKPanel):
@@ -384,6 +416,8 @@ class MIO3SK_PT_main(Mio3SKPanel):
 
 
 class MIO3SK_UL_shape_keys(UIList):
+    scroll_request = None
+
     def get_icon_for_key_block(self, key_block, active_ext, ext):
         if not active_ext or not ext:
             return icons.default
@@ -505,16 +539,54 @@ class MIO3SK_UL_shape_keys(UIList):
         items = getattr(data, propname)
 
         ext_data = obj.mio3sk.ext_data
-        ext_names = {name for name, ext in ext_data.items() if ext.filter_flag}
+        hidden_flags = [False] * len(ext_data)
+        ext_data.foreach_get("filter_flag", hidden_flags)
 
         bit_on = self.bitflag_filter_item
-        flt_flags = [bit_on if (item.name not in ext_names) else 0 for item in items]
+        if any(hidden_flags):
+            hidden_names = {name for name, hidden in zip(ext_data.keys(), hidden_flags) if hidden}
+            flt_flags = [0 if name in hidden_names else bit_on for name in items.keys()]
+        else:
+            flt_flags = [bit_on] * len(items)
+
+        request = MIO3SK_UL_shape_keys.scroll_request
+        if request and request[0] == context.region.as_pointer():
+            MIO3SK_UL_shape_keys.scroll_request = None
+            active_index = obj.active_shape_key_index
+            if request[1:] == (obj.session_uid, active_index):
+                self.scroll_to_active(flt_flags, active_index, request[0])
 
         flt_order = []
         if self.use_filter_sort_alpha and len(items) > 1:
             flt_order = UI_UL_list.sort_items_by_name(items, "name")
 
         return flt_flags, flt_order
+
+    def scroll_to_active(self, flags, active_index, region_id):
+        visible_flag = 0 if self.use_filter_invert else self.bitflag_filter_item
+        if not 0 <= active_index < len(flags) or flags[active_index] != visible_flag:
+            return
+
+        # Blender scrolls to the active row when the visible item count changes.
+        # Omit one other row for one draw to trigger it without editing the object.
+        for index in range(len(flags) - 1, -1, -1):
+            if index != active_index and flags[index] == visible_flag:
+                flags[index] ^= self.bitflag_filter_item
+                break
+        else:
+            return
+
+        def redraw_list():
+            # Drawing is in progress. Resolve the region again on the next
+            # timer tick in case the editor has since closed.
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    for region in area.regions:
+                        if region.as_pointer() == region_id:
+                            region.tag_redraw()
+                            return
+
+        bpy.app.timers.register(redraw_list)
 
     def draw_filter(self, context, layout):
         row = layout.row(align=True)
@@ -528,6 +600,7 @@ class MIO3SK_UL_shape_keys(UIList):
 
 
 classes = [
+    OBJECT_OT_mio3sk_show_active,
     MIO3SK_PT_main,
     MIO3SK_UL_shape_keys,
 ]
@@ -539,5 +612,6 @@ def register():
 
 
 def unregister():
+    MIO3SK_UL_shape_keys.scroll_request = None
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

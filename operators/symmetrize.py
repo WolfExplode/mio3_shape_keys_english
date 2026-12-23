@@ -1,9 +1,10 @@
 import bpy
 import bmesh
-from mathutils import Vector, kdtree
+import numpy as np
 from bpy.props import FloatProperty, EnumProperty
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, has_shape_key
+from ..utils.mesh import find_mirror_indices, read_bmesh_co, read_key_co, write_shape_co
 
 
 class MESH_OT_mio3sk_symmetrize(Mio3SKOperator):
@@ -49,76 +50,52 @@ class MESH_OT_mio3sk_symmetrize(Mio3SKOperator):
         if obj. type == "LATTICE":
             self.lattice_symmetrize(obj)
             return {"FINISHED"}
-
-        if not is_edit:
-            bpy.ops.object.mode_set(mode="EDIT")
-
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        basis_layer = bm.verts.layers.shape.get(basis_kb.name)
-        active_layer = bm.verts.layers.shape.get(active_kb.name)
-        if not basis_layer or not active_layer:
+        if obj.type != "MESH":
             return {"CANCELLED"}
 
-        selected_verts = bm.verts if not is_edit else {v for v in bm.verts if v.select}
-        symmetry_pairs = self.find_symmetry_pairs(bm, selected_verts, basis_layer)
-
-        axis_type = self.direction.split("_")[1]
-
-        for v_src, v_dst in symmetry_pairs:
-            src_basis = v_src[basis_layer]
-            src_active = v_src[active_layer]
-            src_delta = src_active - src_basis
-            mirrored_delta = src_delta.copy()
-            if axis_type == "X":
-                mirrored_delta.x = -src_delta.x
-            elif axis_type == "Y":
-                mirrored_delta.y = -src_delta.y
-            else:
-                mirrored_delta.z = -src_delta.z
-            dst_basis = v_dst[basis_layer]
-            v_dst.co = dst_basis + mirrored_delta
-
-        bmesh.update_edit_mesh(obj.data)
-        if not is_edit:
+        if not is_edit and obj.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
 
+        if is_edit:
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            basis_layer = bm.verts.layers.shape.get(basis_kb.name)
+            active_layer = bm.verts.layers.shape.get(active_kb.name)
+            if not basis_layer or not active_layer:
+                return {"CANCELLED"}
+
+            selected = np.array([v.select for v in bm.verts], dtype=bool)
+            dst, new_co = self.symmetrize(read_bmesh_co(bm, basis_layer), read_bmesh_co(bm, active_layer), selected)
+
+            verts = bm.verts
+            for i, co in zip(dst.tolist(), new_co.tolist()):
+                verts[i].co = co
+            bmesh.update_edit_mesh(obj.data)
+        else:
+            shape_co = read_key_co(active_kb)
+            dst, new_co = self.symmetrize(read_key_co(basis_kb), shape_co)
+            shape_co[dst] = new_co
+            write_shape_co(obj, active_kb, shape_co)
+            obj.data.update()
 
         self.print_time()
         return {"FINISHED"}
 
-    def find_symmetry_pairs(self, bm, selected_verts, basis_layer):
-        pairs = []
-        symm_co = Vector()
-        kd = kdtree.KDTree(len(bm.verts))
-        for i, v in enumerate(bm.verts):
-            basis_co = v[basis_layer]
-            kd.insert(basis_co, i)
-        kd.balance()
+    def symmetrize(self, basis_co, shape_co, selected=None):
+        """書き込み先の頂点インデックスと新しい座標を返す"""
+        sign, axis_name = self.direction.split("_")
+        axis = "XYZ".index(axis_name)
+        side = basis_co[:, axis]
+        is_source = side >= 0 if sign == "POSITIVE" else side <= 0
+        if selected is not None:
+            is_source &= selected
 
-        axis_type = self.direction.split("_")[1]
-        positive = self.direction.startswith("POSITIVE")
-
-        for v in selected_verts:
-            basis_co = v[basis_layer]
-            process_vertex = False
-            if axis_type == "X":
-                process_vertex = (basis_co.x >= 0) if positive else (basis_co.x <= 0)
-            elif axis_type == "Y":
-                process_vertex = (basis_co.y >= 0) if positive else (basis_co.y <= 0)
-            else:
-                process_vertex = (basis_co.z >= 0) if positive else (basis_co.z <= 0)
-
-            if process_vertex:
-                symm_co.x = -basis_co.x if axis_type == "X" else basis_co.x
-                symm_co.y = -basis_co.y if axis_type == "Y" else basis_co.y
-                symm_co.z = -basis_co.z if axis_type == "Z" else basis_co.z
-
-                co_find = kd.find(symm_co)
-                if co_find[2] < self.threshold:
-                    symm_vert = bm.verts[co_find[1]]
-                    pairs.append((v, symm_vert))
-        return pairs
+        mirror_indices = find_mirror_indices(basis_co, self.threshold, axis)
+        src = np.flatnonzero(is_source & (mirror_indices != -1))
+        dst = mirror_indices[src]
+        delta = shape_co[src] - basis_co[src]
+        delta[:, axis] *= -1
+        return dst, basis_co[dst] + delta
 
     def lattice_symmetrize(self, obj):
         lattice = obj.data

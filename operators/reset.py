@@ -4,6 +4,7 @@ from bpy.props import EnumProperty
 from bpy.app.translations import pgettext_iface as tt_iface, pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, has_shape_key
+from ..utils.mesh import write_key_co
 
 
 class MESH_OT_mio3sk_reset(Mio3SKOperator):
@@ -54,7 +55,7 @@ class MESH_OT_mio3sk_reset(Mio3SKOperator):
             elif not active_kb.lock_shape:
                 basis_co_flat = np.empty(len(obj.data.vertices) * 3, dtype=np.float32)
                 obj.data.vertices.foreach_get("co", basis_co_flat)
-                active_kb.data.foreach_set("co", basis_co_flat)
+                write_key_co(active_kb, basis_co_flat)
                 obj.data.update()
             else:
                 self.report({"ERROR"}, pgettext_rpt("Active Shape Key is Locked"))
@@ -89,7 +90,7 @@ class OBJECT_OT_mio3sk_reset(Mio3SKOperator):
         selected_len = sum(ext.select for ext in obj.mio3sk.ext_data)
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         layout.label(
-            text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len), icon="SHAPEKEY_DATA"
+            text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len), icon="SHAPEKEY_DATA"
         )
 
     def execute(self, context):
@@ -113,7 +114,7 @@ class OBJECT_OT_mio3sk_reset(Mio3SKOperator):
             for kb in key_blocks:
                 if kb.name not in selected_names or kb.lock_shape:
                     continue
-                kb.data.foreach_set("co", basis_co_flat)
+                write_key_co(kb, basis_co_flat)
             obj.data.update()
 
         self.print_time()
@@ -153,7 +154,7 @@ class OBJECT_OT_mio3sk_set_value_zero(Mio3SKOperator):
         key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
         if selected_len:
             layout.label(
-                text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+                text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
                 icon="SHAPEKEY_DATA",
             )
         layout.prop(self, "mode", expand=True)

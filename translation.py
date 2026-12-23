@@ -61,7 +61,7 @@ translation_dict = {
 
         # Select
         ("*", "Select Keys"): "選択キー",
-        ("*", "{} of {} shape keys selected"): "{}個中 {} 個のシェイプキーを選択",
+        ("*", "{1} of {0} shape keys selected"): "{}個中 {} 個のシェイプキーを選択",
         ("", "Select\n[Alt] Group Select"): "選択\n[Alt] グループ選択",
         ("Operator", "Delete Selected Shape Keys"): "選択したシェイプキーを削除",
         ("Operator", "Remove Drivers"): "ドライバーを削除",
@@ -285,6 +285,10 @@ translation_dict = {
         ("Operator", "Select keys using selected vertices"): "選択した頂点を使用するキーを選択",
         ("Operator", "Select keys that move selected vertices"): "選択した頂点が移動しているキーを選択します",
         ("Operator", "Select asymmetric L/R keys"): "左右非対称のキーを選択",
+        ("Operator", "Select Asymmetric Shape Keys"): "頂点位置が左右非対称なキーを選択",
+        ("*", "Select shape keys that deform mirrored Basis vertices asymmetrically across local X"): "ベースの対称な頂点をローカルX軸で非対称に変形するキーを選択",
+        ("*", "Exclude Vertex Group"): "除外する頂点グループ",
+        ("*", "Skip mirror pairs that include a vertex assigned to this group, including zero-weight assignments"): "ウェイトが0の頂点も含め、このグループに割り当てられた頂点を含む対称ペアを除外します",
         ("Operator", "Select asymmetric shape keys"): "非対称変形のシェイプキーを選択します",
         ("Operator", "Select All"): "すべて選択",
         ("Operator", "Select all shape keys"): "シェイプキーをすべて選択します",

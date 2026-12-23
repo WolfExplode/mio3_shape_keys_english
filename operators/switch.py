@@ -1,9 +1,9 @@
 import bpy
-import bmesh
+import numpy as np
 from bpy.props import BoolProperty
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key
-from ..utils.mesh import find_x_mirror_verts
+from ..utils.mesh import add_mirror_selection, read_key_co, write_key_co, write_shape_co
 
 
 class OBJECT_OT_mio3sk_switch_with_basis(Mio3SKOperator):
@@ -48,32 +48,23 @@ class OBJECT_OT_mio3sk_switch_with_basis(Mio3SKOperator):
         else:
             target_key_blocks = [obj.active_shape_key]
 
+        basis_kb = obj.data.shape_keys.reference_key
         for kb in target_key_blocks:
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-            bm.verts.ensure_lookup_table()
+            basis_co = read_key_co(basis_kb)
+            shape_co = read_key_co(kb)
 
             if is_edit:
-                selected_verts = {v for v in bm.verts if v.select}
+                selected = np.empty(len(basis_co), dtype=bool)
+                obj.data.vertices.foreach_get("select", selected)
                 if obj.use_mesh_mirror_x:
-                    selected_verts.update(find_x_mirror_verts(bm, selected_verts))
-                target_vert_indices = {v.index for v in selected_verts}
+                    add_mirror_selection(basis_co, selected)
+                new_basis_co = np.where(selected[:, None], shape_co, basis_co)
+                new_shape_co = np.where(selected[:, None], basis_co, shape_co)
             else:
-                target_vert_indices = None
+                new_basis_co, new_shape_co = shape_co, basis_co
 
-            basis_co = [v.co.copy() for v in bm.verts]
-            shape_co = [kb.data[i].co.copy() for i in range(len(bm.verts))]
-
-            for i in range(len(bm.verts)):
-                if not is_edit or i in target_vert_indices:
-                    bm.verts[i].co = shape_co[i]
-
-            bm.to_mesh(obj.data)
-            bm.free()
-
-            for i, co in enumerate(basis_co):
-                if not is_edit or i in target_vert_indices:
-                    kb.data[i].co = co
+            write_shape_co(obj, basis_kb, new_basis_co)
+            write_key_co(kb, new_shape_co)
 
         if is_edit:
             bpy.ops.object.mode_set(mode="EDIT")

@@ -5,6 +5,7 @@ from bpy.props import BoolProperty, FloatProperty, EnumProperty
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, valid_shape_key
+from ..utils.mesh import read_bmesh_co, read_key_co, write_key_co
 
 
 class MESH_OT_mio3sk_clean(Mio3SKOperator):
@@ -47,25 +48,17 @@ class MESH_OT_mio3sk_clean(Mio3SKOperator):
         
         obj.update_from_editmode()
 
-        v_len = len(obj.data.vertices)
-
         bm = bmesh.from_edit_mesh(obj.data)
         bm.verts.ensure_lookup_table()
 
-        basis_kb = obj.data.shape_keys.reference_key
-        basis_co = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co)
-        basis_xyz = basis_co.reshape(-1, 3)
+        basis_co = read_key_co(obj.data.shape_keys.reference_key)
+        distances = np.linalg.norm(read_bmesh_co(bm).astype(np.float64) - basis_co, axis=1)
+        indices = np.flatnonzero((distances > 0) & (distances <= self.threshold))
+        cleaned_count = len(indices)
 
-        shape_co = np.array([v.co for v in bm.verts])
-        distances = np.linalg.norm(shape_co - basis_xyz, axis=1)
-        movement_mask = (distances > 0) & (distances <= self.threshold)
-
-        cleaned_count = 0
-        for idx, mask in enumerate(movement_mask):
-            if mask:
-                bm.verts[idx].co = basis_xyz[idx].copy()
-                cleaned_count += 1
+        verts = bm.verts
+        for i, co in zip(indices.tolist(), basis_co[indices].tolist()):
+            verts[i].co = co
 
         bmesh.update_edit_mesh(obj.data)
 
@@ -117,7 +110,7 @@ class OBJECT_OT_mio3sk_clean_selected(Mio3SKOperator):
     #     key_blocks_len = len(obj.data.shape_keys.key_blocks) - 1
     #     if selected_len:
     #         layout.label(
-    #             text=tt_iface("{} of {} shape keys selected").format(key_blocks_len, selected_len),
+    #             text=tt_iface("{1} of {0} shape keys selected").format(key_blocks_len, selected_len),
     #             icon="SHAPEKEY_DATA",
     #         )
     #     layout.prop(self, "threshold")
@@ -130,7 +123,6 @@ class OBJECT_OT_mio3sk_clean_selected(Mio3SKOperator):
 
         basis_kb = obj.data.shape_keys.reference_key
         key_blocks = obj.data.shape_keys.key_blocks
-        v_len = len(obj.data.vertices)
 
         if self.mode == "ACTIVE":
             selected_names = {obj.active_shape_key.name}
@@ -139,28 +131,18 @@ class OBJECT_OT_mio3sk_clean_selected(Mio3SKOperator):
         else:
             selected_names = {kb.name for kb in key_blocks[1:]}
 
-        basis_co = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co)
-        basis_xyz = basis_co.reshape(-1, 3)
-
+        basis_co = read_key_co(basis_kb)
         threshold = self.threshold
-        active_index = obj.active_shape_key_index
         for kb in key_blocks[1:]:
             if kb.name not in selected_names or kb == basis_kb:
                 continue
-            obj.active_shape_key_index = key_blocks.find(kb.name)
-            
-            shape_co = np.empty(v_len * 3, dtype=np.float32)
-            kb.data.foreach_get("co", shape_co)
-            shape_xyz = shape_co.reshape(-1, 3)
 
-            dist = np.linalg.norm(shape_xyz - basis_xyz, axis=1)
+            shape_co = read_key_co(kb)
+            dist = np.linalg.norm(shape_co - basis_co, axis=1)
             small_movement_mask = (dist > 0) & (dist <= threshold)
-            new_co = shape_xyz.copy()
-            new_co[small_movement_mask] = basis_xyz[small_movement_mask]
-            kb.data.foreach_set("co", new_co.ravel())
-
-        obj.active_shape_key_index = active_index
+            if small_movement_mask.any():
+                shape_co[small_movement_mask] = basis_co[small_movement_mask]
+                write_key_co(kb, shape_co)
 
         obj.data.update()
         self.print_time()

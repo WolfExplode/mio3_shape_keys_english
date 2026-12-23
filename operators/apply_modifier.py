@@ -7,6 +7,7 @@ from bpy.props import BoolProperty, CollectionProperty
 from ..utils.utils import is_local_obj, has_shape_key
 # from ..utils.ext_data import update_sync_shape_keys_value
 from ..classes.operator import Mio3SKOperator
+from ..utils.mesh import read_key_co, write_key_co
 
 # EXCLUDE_MODIFIERS = {"DECIMATE", "WELD", "EDGE_SPLIT", "REMESH"}
 
@@ -118,15 +119,11 @@ class OBJECT_OT_mio3sk_modifier_apply(Mio3SKOperator):
         key_blocks.foreach_set("value", [0.0] * len(key_blocks))
 
         # 使用していないキー
-        v_len = len(obj.data.vertices)
-        basis_co = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co)
         unused = set()
         if not self.apply_sync_collection:
+            basis_co = read_key_co(basis_kb)
             for kb in key_blocks[1:]:
-                shape_co = np.empty(v_len * 3, dtype=np.float32)
-                kb.data.foreach_get("co", shape_co)
-                if np.any(np.abs(basis_co - shape_co) > 0.00001):
+                if np.any(np.abs(basis_co - read_key_co(kb)) > 0.00001):
                     continue
                 unused.add(kb.name)
 
@@ -188,12 +185,13 @@ class OBJECT_OT_mio3sk_modifier_apply(Mio3SKOperator):
 
         v_len = len(obj.data.vertices)
         error = False
+        # Add the keys after the loop: adding one makes obj itself re-evaluate in every iteration.
+        new_shapes = []
         for kb in copy_key_blocks[1:]:
             state = key_states.get(kb.name)
             skip_muted = not self.use_muted_keys and state is not None and state["mute"]
-            if kb.name in unused or skip_muted:
-                new_shape_key = obj.shape_key_add(name=kb.name, from_mix=False)
-            else:
+            new_co = None
+            if kb.name not in unused and not skip_muted:
                 kb.value = 1.0
                 self.sync_shape_key(sync_objects, kb, 1.0)
 
@@ -202,16 +200,19 @@ class OBJECT_OT_mio3sk_modifier_apply(Mio3SKOperator):
                 eval_mesh = eval_obj.to_mesh()
                 if v_len != len(eval_mesh.vertices):
                     error = True
-                    new_shape_key = obj.shape_key_add(name=kb.name, from_mix=False)
                     # print("[Object:{} Key:{}] 適用後の頂点数が異なるため統合できません".format(obj.name, kb.name))
                 else:
-                    eval_co_flat = np.empty(len(eval_mesh.vertices) * 3, dtype=np.float32)
-                    new_shape_key = obj.shape_key_add(name=kb.name, from_mix=False)
-                    eval_mesh.vertices.foreach_get("co", eval_co_flat)
-                    new_shape_key.data.foreach_set("co", eval_co_flat)
+                    new_co = np.empty(v_len * 3, dtype=np.float32)
+                    eval_mesh.vertices.foreach_get("co", new_co)
                 eval_obj.to_mesh_clear()
                 kb.value = 0.0
                 self.sync_shape_key(sync_objects, kb, 0.0)
+            new_shapes.append((kb.name, new_co))
+
+        for name, new_co in new_shapes:
+            new_shape_key = obj.shape_key_add(name=name, from_mix=False)
+            if new_co is not None:
+                write_key_co(new_shape_key, new_co)
 
         # キーの状態（値・ミュート・スライダー範囲など）を復元
         new_key_blocks = obj.data.shape_keys.key_blocks

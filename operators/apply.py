@@ -1,9 +1,9 @@
 import bpy
-import bmesh
 import numpy as np
 from bpy.props import BoolProperty
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import valid_shape_key, is_local_obj
+from ..utils.mesh import read_key_co, write_key_co, write_shape_co
 
 
 class OBJECT_OT_mio3sk_apply_to_basis(Mio3SKOperator):
@@ -53,18 +53,8 @@ class OBJECT_OT_mio3sk_apply_to_basis(Mio3SKOperator):
             bpy.ops.mesh.blend_from_shape(shape=active_kb.name, add=False)
             obj.active_shape_key_index = active_kb_index
         else:
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-            bm.verts.ensure_lookup_table()
+            write_shape_co(obj, basis_kb, read_key_co(active_kb))
 
-            shape_co = [active_kb.data[i].co.copy() for i in range(len(bm.verts))]
-            for i in range(len(bm.verts)):
-                bm.verts[i].co = shape_co[i]
-
-            bm.to_mesh(obj.data)
-            bm.free()
-            obj.data.update()
-        
         obj.data.update()
 
         context.window_manager.mio3sk.apply_to_basis = active_kb.name
@@ -73,34 +63,16 @@ class OBJECT_OT_mio3sk_apply_to_basis(Mio3SKOperator):
             if is_edit:
                 bpy.ops.object.mode_set(mode="OBJECT")
 
-            v_len = len(basis_kb.data)
-            src_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            bas_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            active_kb.data.foreach_get("co", src_co_flat)
-            basis_kb.data.foreach_get("co", bas_co_flat)
-            delta_co_flat = src_co_flat - bas_co_flat
+            bas_co = read_key_co(basis_kb)
+            delta_co = read_key_co(active_kb) - bas_co
 
-            bas_co = bas_co_flat.reshape(-1, 3)
-
-            moved_only = True
-            ext_data = obj.mio3sk.ext_data
-            for ext in ext_data:
-                if (target_kb := shape_keys.key_blocks.get(ext.name)) is not None:
-                    if ext.protect_delta:
-                        target_co_flat = np.empty(v_len * 3, dtype=np.float32)
-                        target_kb.data.foreach_get("co", target_co_flat)
-
-                        target_co = target_co_flat.reshape(-1, 3)
-                        delta_co = delta_co_flat.reshape(-1, 3)
-
-                        if moved_only:
-                            moved = np.any(np.abs(target_co - bas_co) > 1e-6, axis=1)
-                            if moved.any():
-                                target_co[moved] += delta_co[moved] * -1
-                        else:
-                            target_co += delta_co * -1
-
-                        target_kb.data.foreach_set("co", target_co_flat)
+            for ext in obj.mio3sk.ext_data:
+                if ext.protect_delta and (target_kb := shape_keys.key_blocks.get(ext.name)) is not None:
+                    target_co = read_key_co(target_kb)
+                    moved = np.any(np.abs(target_co - bas_co) > 1e-6, axis=1)
+                    if moved.any():
+                        target_co[moved] -= delta_co[moved]
+                        write_key_co(target_kb, target_co)
 
             obj.data.update()
 

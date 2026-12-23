@@ -11,11 +11,13 @@ try:
 except ImportError:
     _HAS_SCIPY = False
 
-from mathutils import Vector, kdtree
-from mathutils.geometry import intersect_point_tri_2d
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.interpolate import poly_3d_calc
 from ..classes.operator import Mio3SKGlobalOperator
 from ..globals import DEBUG
 from ..utils.ext_data import refresh_data, transfer_ext_data, add_ext_data
+from ..utils.mesh import NearestPoints, read_key_co, write_key_co
 
 
 def _transfer_native_properties(source_kb, target_kb, target_obj):
@@ -202,7 +204,7 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
         target_basis_co = self._read_co(target_obj.data.vertices, target_len)
         if self.mapping_mode == "SHAPE_POSITION":
             target_tmp_key = target_obj.shape_key_add(name="__TMP__", from_mix=True)
-            target_mapping_co = self._read_co(target_tmp_key.data, target_len)
+            target_mapping_co = read_key_co(target_tmp_key)
             target_obj.shape_key_remove(target_tmp_key)
         else:
             target_mapping_co = target_basis_co
@@ -211,7 +213,7 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
         if self.method == "MESH":
             source_tmp_key = source_obj.shape_key_add(name="__TMP__", from_mix=True)
 
-        source_basis_co = self._read_co(source_obj.data.shape_keys.reference_key.data, source_len)
+        source_basis_co = read_key_co(source_obj.data.shape_keys.reference_key)
 
         source_size = np.ptp(source_basis_co, axis=0)
         target_size = np.ptp(target_basis_co, axis=0)
@@ -226,7 +228,7 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
         if self.mapping_mode == "INDEX":
             direct, interp = self._mapping_by_index(source_len, target_len)
         elif self.mapping_mode == "UV":
-            direct, interp = self._mapping_by_uv(source_obj, target_obj, target_len)
+            direct, interp = self._mapping_by_uv(source_obj, target_obj)
         else:
             if DEBUG:
                 print("[transfer] mapping backend: scipy cKDTree" if _HAS_SCIPY else "[transfer] mapping backend: mathutils KDTree")
@@ -259,7 +261,7 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
         last_processed_key = None
         processed_key_names = set()
         for kb in target_keys:
-            source_shape_co = self._read_co(kb.data, source_len)
+            source_shape_co = read_key_co(kb)
             source_diff = source_shape_co - source_basis_co
 
             try:
@@ -284,7 +286,7 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
                 else:
                     new_key = target_obj.shape_key_add(name=key_name, from_mix=False)
 
-                new_key.data.foreach_set("co", new_key_co.ravel())
+                write_key_co(new_key, new_key_co)
                 new_key.value = 0.0
 
                 if self.transfer_properties:
@@ -367,188 +369,120 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
             target_co = (target_co - target_co.mean(axis=0)) / target_scale
 
         vg = source_obj.vertex_groups.get(self.mapping_mask) if self.mapping_mask else None
+        mapping_indices = None
         if vg is not None:
             gidx = vg.index
-            has_weight = lambda v: any(g.group == gidx and g.weight > 0 for g in v.groups)
-            mapping_indices = [v.index for v in source_obj.data.vertices if has_weight(v) != self.mapping_mask_invert]
-        else:
-            mapping_indices = range(len(source_co))
+            has_weight = [any(g.group == gidx and g.weight > 0 for g in v.groups) for v in source_obj.data.vertices]
+            mapping_indices = np.flatnonzero(np.array(has_weight, dtype=bool) != self.mapping_mask_invert)
 
         if _HAS_SCIPY and vg is None:
             return self._mapping_by_position_scipy(source_co, target_co, threshold)
 
-        kd = kdtree.KDTree(len(mapping_indices) or len(source_co))
-        for i in (mapping_indices if mapping_indices else range(len(source_co))):
-            kd.insert(Vector(source_co[i]), i)
-        kd.balance()
+        if mapping_indices is None or not len(mapping_indices):
+            mapping_indices = np.arange(len(source_co))
 
-        direct_t, direct_s = [], []
-        interp_rows = []
+        points = NearestPoints(source_co[mapping_indices])
+        nearest, dists = points.find(target_co)
+        is_direct = dists <= threshold
+        direct_t = np.flatnonzero(is_direct)
+        rest = np.flatnonzero(~is_direct)
 
-        for i, co in enumerate(target_co):
-            query = Vector(co)
-            _, index, dist = kd.find(query)
-            if dist <= threshold:
-                direct_t.append(i)
-                direct_s.append(index)
-                continue
+        s_table, dists = self._find_neighbors(points, target_co[rest], 8)
+        dists = np.maximum(dists, 1e-8)
+        weights = 1.0 / (dists * dists)
+        weights[weights <= weights.max(axis=1, initial=0.0, keepdims=True) * 0.01] = 0.0
 
-            found_points = kd.find_n(query, 8)
-            if not found_points:
-                continue
-            s_idx = np.fromiter((idx for _c, idx, _d in found_points), dtype=np.int32)
-            dists = np.fromiter((d for _c, _i, d in found_points), dtype=np.float32)
-            dists = np.maximum(dists, 1e-8)
-            weights = 1.0 / (dists * dists)
-            mask = weights > weights.max() * 0.01
-            if not mask.any():
-                continue
-            interp_rows.append((i, list(zip(s_idx[mask].tolist(), weights[mask].tolist()))))
-
-        return self._pack_direct(direct_t, direct_s), self._pack_interp(interp_rows)
+        return (
+            self._pack_direct(direct_t, mapping_indices[nearest[is_direct]]),
+            self._pack_interp(rest, mapping_indices[s_table], weights),
+        )
 
     def _mapping_by_position_scipy(self, source_co, target_co, threshold):
         tree = cKDTree(source_co)
-        dists_1, indices_1 = tree.query(target_co, k=1)
-        dists_1 = dists_1.ravel()
-        indices_1 = indices_1.ravel()
+        dists, nearest = tree.query(target_co, k=1)
+        is_direct = dists <= threshold
+        direct_t = np.flatnonzero(is_direct)
+        rest = np.flatnonzero(~is_direct)
 
-        direct_t = []
-        direct_s = []
-        interp_rows = []
-        unmapped = np.where(dists_1 > threshold)[0]
-        direct_mask = dists_1 <= threshold
-        for i in range(len(target_co)):
-            if direct_mask[i]:
-                direct_t.append(i)
-                direct_s.append(int(indices_1[i]))
+        interp = None
+        if len(rest):
+            dists, s_table = tree.query(target_co[rest], k=8)
+            # Missing neighbors are reported with an infinite distance and an out of range index.
+            missing = np.isinf(dists)
+            s_table = np.where(missing, 0, s_table)
+            dists = np.where(missing, 0.0, dists).astype(np.float32)
+            norm_d = dists / (dists.max(axis=1, keepdims=True) + 1e-6)
+            weights = np.exp(-4.0 * norm_d * norm_d)
+            weights[missing] = 0.0
+            weights[weights <= weights.max(axis=1, keepdims=True) * 0.1] = 0.0
+            interp = self._pack_interp(rest, s_table, weights)
 
-        if len(unmapped) > 0:
-            dists_8, indices_8 = tree.query(target_co[unmapped], k=8)
-            for ui, target_idx in enumerate(unmapped):
-                idx = indices_8[ui]
-                d = dists_8[ui]
-                valid = d < np.inf
-                if not np.any(valid):
-                    continue
-                idx = idx[valid]
-                d = d[valid].astype(np.float32)
-                max_d = float(d.max()) + 1e-6
-                norm_d = d / max_d
-                weights = np.exp(-4.0 * norm_d * norm_d)
-                threshold_w = float(weights.max()) * 0.1
-                mask = weights > threshold_w
-                if not np.any(mask):
-                    continue
-                weights = weights[mask]
-                idx = idx[mask]
-                weights /= float(weights.sum())
-                interp_rows.append((int(target_idx), list(zip(idx.tolist(), weights.tolist()))))
+        return self._pack_direct(direct_t, nearest[is_direct]), interp
 
-        return self._pack_direct(direct_t, direct_s), self._pack_interp(interp_rows)
+    def _mapping_by_uv(self, source_obj, target_obj):
+        # Use the UVs of face corners: averaged per vertex, seam vertices would land between their islands.
+        source_verts, source_uvs = self._read_corner_uvs(source_obj.data)
+        target_verts, target_uvs = self._read_corner_uvs(target_obj.data)
 
-    def _mapping_by_uv(self, source_obj, target_obj, target_len):
-        source_uvs = self._build_vertex_uv_map(source_obj)
-        target_uvs = self._build_vertex_uv_map(target_obj)
-        if source_uvs is None or target_uvs is None:
-            return None, None
+        # Every corner of a target vertex lies on the surface, any of them will do. Loose vertices have none.
+        target_verts, corners = np.unique(target_verts, return_index=True)
+        target_uvs = target_uvs[corners]
 
-        kd_uv = kdtree.KDTree(len(source_uvs))
-        for idx, uv in enumerate(source_uvs):
-            kd_uv.insert(Vector((float(uv[0]), float(uv[1]), 0.0)), idx)
-        kd_uv.balance()
+        # 同じ頂点の同じUVは1つにまとめる
+        points = np.unique(np.column_stack((source_verts, source_uvs)), axis=0)
+        nearest, dists = NearestPoints(points[:, 1:]).find(target_uvs)
+        is_direct = dists <= self.threshold_uv
 
-        source_tris = []
-        tri_centers = []
-        for poly in source_obj.data.polygons:
-            verts = poly.vertices
-            n = len(verts)
-            if n < 3:
-                continue
-            face_uvs = source_uvs[np.asarray(verts, dtype=np.int32)]
-            for i in range(1, n - 1):
-                tri_verts = (int(verts[0]), int(verts[i]), int(verts[i + 1]))
-                tri_uvs = np.asarray((face_uvs[0], face_uvs[i], face_uvs[i + 1]), dtype=np.float32)
-                bbox = (
-                    float(tri_uvs[:, 0].min()) - 0.001,
-                    float(tri_uvs[:, 1].min()) - 0.001,
-                    float(tri_uvs[:, 0].max()) + 0.001,
-                    float(tri_uvs[:, 1].max()) + 0.001,
-                )
-                source_tris.append((tri_uvs, tri_verts, bbox))
-                center = tri_uvs.mean(axis=0)
-                tri_centers.append(Vector((float(center[0]), float(center[1]), 0.0)))
+        return (
+            self._pack_direct(target_verts[is_direct], points[nearest[is_direct], 0].astype(np.int32)),
+            self._interpolate_by_uv(source_obj.data, source_uvs, target_verts[~is_direct], target_uvs[~is_direct]),
+        )
 
-        tri_kd = kdtree.KDTree(len(tri_centers))
-        for i, c in enumerate(tri_centers):
-            tri_kd.insert(c, i)
-        tri_kd.balance()
-
-        direct_t, direct_s = [], []
-        interp_rows = []
-        threshold = self.threshold_uv
-
-        for target_idx, target_uv in enumerate(target_uvs):
-            if target_idx >= target_len:
-                continue
-            tu, tv = float(target_uv[0]), float(target_uv[1])
-            query = Vector((tu, tv, 0.0))
-            _co, index, dist = kd_uv.find(query)
-            if dist <= threshold:
-                direct_t.append(target_idx)
-                direct_s.append(index)
-                continue
-
-            mapping = None
-            for _, tri_idx, _ in tri_kd.find_n(query, 10):
-                tri_uvs, tri_verts, bbox = source_tris[tri_idx]
-                if not (bbox[0] <= tu <= bbox[2] and bbox[1] <= tv <= bbox[3]):
-                    continue
-                bary = intersect_point_tri_2d(
-                    (tu, tv),
-                    Vector((float(tri_uvs[0][0]), float(tri_uvs[0][1]))),
-                    Vector((float(tri_uvs[1][0]), float(tri_uvs[1][1]))),
-                    Vector((float(tri_uvs[2][0]), float(tri_uvs[2][1]))),
-                )
-                if isinstance(bary, tuple) and len(bary) == 2:
-                    u, v = bary
-                    mapping = [
-                        (tri_verts[0], u),
-                        (tri_verts[1], v),
-                        (tri_verts[2], 1.0 - u - v),
-                    ]
-                    break
-
-            if mapping is None:
-                found_points = kd_uv.find_n(query, 4)
-                if not found_points:
-                    continue
-                s_idx = np.fromiter((idx for _c, idx, _d in found_points), dtype=np.int32)
-                dists = np.fromiter((d for _c, _i, d in found_points), dtype=np.float32)
-                weights = 1.0 / (dists * dists + 1e-6)
-                mapping = list(zip(s_idx.tolist(), weights.tolist()))
-
-            interp_rows.append((target_idx, mapping))
-
-        return self._pack_direct(direct_t, direct_s), self._pack_interp(interp_rows)
-
-    @staticmethod
-    def _build_vertex_uv_map(obj):
-        mesh = obj.data
-        uv_layer = mesh.uv_layers.active
-        if uv_layer is None:
+    def _interpolate_by_uv(self, source_mesh, source_uvs, target_verts, target_uvs):
+        """ソースのUV三角形上の最も近い点から補間する"""
+        source_mesh.calc_loop_triangles()
+        tri_count = len(source_mesh.loop_triangles)
+        if not tri_count or not len(target_verts):
             return None
 
-        uvs = np.empty((len(mesh.loops), 2), dtype=np.float32)
-        uv_layer.data.foreach_get("uv", uvs.ravel())
-        loop_vertex_indices = np.empty(len(mesh.loops), dtype=np.int32)
-        mesh.loops.foreach_get("vertex_index", loop_vertex_indices)
+        tri_corners = np.empty((tri_count, 3), dtype=np.int32)
+        tri_verts = np.empty((tri_count, 3), dtype=np.int32)
+        source_mesh.loop_triangles.foreach_get("loops", tri_corners.ravel())
+        source_mesh.loop_triangles.foreach_get("vertices", tri_verts.ravel())
 
-        vert_uv_sum = np.zeros((len(mesh.vertices), 2), dtype=np.float32)
-        vert_uv_count = np.zeros(len(mesh.vertices), dtype=np.int32)
-        np.add.at(vert_uv_sum, loop_vertex_indices, uvs)
-        np.add.at(vert_uv_count, loop_vertex_indices, 1)
-        return vert_uv_sum / np.maximum(vert_uv_count[:, None], 1)
+        source_co = [Vector(co) for co in source_uvs.tolist()]
+        triangles = tri_corners.tolist()
+        find_nearest = BVHTree.FromPolygons(source_co, triangles, all_triangles=True).find_nearest
+
+        s_table = np.empty((len(target_verts), 3), dtype=np.int32)
+        weights = np.empty((len(target_verts), 3), dtype=np.float32)
+        for i, uv in enumerate(target_uvs.tolist()):
+            location, _, tri_index, _ = find_nearest(uv)
+            s_table[i] = tri_verts[tri_index]
+            weights[i] = poly_3d_calc([source_co[corner] for corner in triangles[tri_index]], location)
+
+        return self._pack_interp(target_verts, s_table, weights)
+
+    @staticmethod
+    def _read_corner_uvs(mesh):
+        """面コーナーごとの頂点インデックスとUV座標 (u, v, 0)"""
+        corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corner_verts)
+        uvs = np.empty((len(mesh.loops), 2), dtype=np.float32)
+        mesh.uv_layers.active.data.foreach_get("uv", uvs.ravel())
+        return corner_verts, np.pad(uvs, ((0, 0), (0, 1)))
+
+    @staticmethod
+    def _find_neighbors(points, queries, count):
+        """最も近い count 個の点のインデックスと距離のテーブル"""
+        count = min(count, len(points.points))
+        if not len(queries) or not count:
+            return np.zeros((len(queries), count), dtype=np.int32), np.zeros((len(queries), count), dtype=np.float32)
+        find_n = points.tree.find_n
+        found = [hit for co in queries.tolist() for hit in find_n(co, count)]
+        s_table = np.array([hit[1] for hit in found], dtype=np.int32).reshape(-1, count)
+        dists = np.array([hit[2] for hit in found], dtype=np.float32).reshape(-1, count)
+        return s_table, dists
 
     @staticmethod
     def _mapping_by_index(source_len, target_len):
@@ -563,43 +497,16 @@ class OBJECT_OT_mio3sk_shape_transfer(Mio3SKGlobalOperator):
         return arr.reshape(-1, 3)
 
     @staticmethod
-    def _pack_interp(rows):
-        if not rows:
+    def _pack_interp(t_idx, s_table, weights):
+        totals = weights.sum(axis=1, keepdims=True)
+        valid = totals[:, 0] > 0.0
+        if not valid.any():
             return None
-        target_indices = []
-        source_lists = []
-        weight_lists = []
-        max_n = 0
-        for t_idx, mapping in rows:
-            if not mapping:
-                continue
-            s_arr = [int(s) for s, _ in mapping]
-            w_arr = np.asarray([float(w) for _, w in mapping], dtype=np.float32)
-            total = float(w_arr.sum())
-            if total <= 0.0:
-                continue
-            w_arr /= total
-            target_indices.append(t_idx)
-            source_lists.append(s_arr)
-            weight_lists.append(w_arr)
-            if len(s_arr) > max_n:
-                max_n = len(s_arr)
-        if not target_indices:
-            return None
-        n = len(target_indices)
-        s_table = np.zeros((n, max_n), dtype=np.int32)
-        w_table = np.zeros((n, max_n), dtype=np.float32)
-        for i in range(n):
-            k = len(source_lists[i])
-            s_table[i, :k] = source_lists[i]
-            w_table[i, :k] = weight_lists[i]
-        return (np.asarray(target_indices, dtype=np.int32), s_table, w_table)
+        return t_idx[valid], s_table[valid], (weights[valid] / totals[valid]).astype(np.float32)
 
     @staticmethod
-    def _pack_direct(t_list, s_list):
-        if not t_list:
-            return None
-        return (np.asarray(t_list, dtype=np.int32), np.asarray(s_list, dtype=np.int32))
+    def _pack_direct(t_idx, s_idx):
+        return (t_idx, s_idx) if len(t_idx) else None
 
     def _standard_prosess(self, context):
         try:

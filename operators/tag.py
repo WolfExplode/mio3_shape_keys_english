@@ -95,10 +95,11 @@ class OBJECT_OT_mio3sk_tag_list_remove(Mio3SKGlobalOperator):
 
         index = tag_list.find(self.tag) if self.tag else prop_o.tag_active_index
 
+        if not 0 <= index < len(tag_list):
+            return {"CANCELLED"}
         tag_name = tag_list[index].name
-        if tag_list and index >= 0 and index < len(tag_list):
-            tag_list.remove(index)
-            prop_o.tag_active_index = max(0, index - 1)
+        tag_list.remove(index)
+        prop_o.tag_active_index = max(0, index - 1)
 
         for ext in prop_o.ext_data:
             for i in range(len(ext.tags) - 1, -1, -1):
@@ -228,8 +229,9 @@ class OBJECT_OT_mio3sk_clear_tag(Mio3SKGlobalOperator):
             selected_exts = prop_o.ext_data
         else:
             default_ext = prop_o.ext_data.get(obj.active_shape_key.name)
-            if default_ext:
-                selected_exts = [default_ext]
+            if default_ext is None:
+                return {"CANCELLED"}
+            selected_exts = [default_ext]
 
         for ext in selected_exts:
             ext.tags.clear()

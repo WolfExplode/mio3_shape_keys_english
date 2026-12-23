@@ -4,6 +4,7 @@ from bpy.props import FloatProperty
 from bpy.app.translations import pgettext_rpt
 from ..classes.operator import Mio3SKOperator
 from ..utils.utils import is_local_obj, has_shape_key, get_unique_name
+from ..utils.mesh import read_key_co
 
 
 class OBJECT_OT_mio3sk_create_vertex_group(Mio3SKOperator):
@@ -50,10 +51,7 @@ class OBJECT_OT_mio3sk_create_vertex_group(Mio3SKOperator):
             self.report({"WARNING"}, pgettext_rpt("No shape keys selected"))
             return {"CANCELLED"}
 
-        v_len = len(obj.data.vertices)
-        basis_co_flat = np.empty(v_len * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_co_flat)
-        basis_co = basis_co_flat.reshape(-1, 3)
+        basis_co = read_key_co(basis_kb)
 
         vertex_group_names = set(obj.vertex_groups.keys())
         count = 0
@@ -63,10 +61,7 @@ class OBJECT_OT_mio3sk_create_vertex_group(Mio3SKOperator):
         for kb in key_blocks:
             if kb.name not in selected_names or kb == basis_kb:
                 continue
-            shape_co_flat = np.empty(v_len * 3, dtype=np.float32)
-            kb.data.foreach_get("co", shape_co_flat)
-            shape_co = shape_co_flat.reshape(-1, 3)
-            diff = np.linalg.norm(basis_co - shape_co, axis=1)
+            diff = np.linalg.norm(basis_co - read_key_co(kb), axis=1)
             affected = diff > threshold
 
             if not np.any(affected):
@@ -87,8 +82,8 @@ class OBJECT_OT_mio3sk_create_vertex_group(Mio3SKOperator):
 
             vgroup = obj.vertex_groups.new(name=name)
             affected_indices = np.where(affected)[0]
-            for idx in affected_indices:
-                vgroup.add([int(idx)], float(weights[idx]), "REPLACE")
+            for idx, weight in zip(affected_indices.tolist(), weights[affected_indices].tolist()):
+                vgroup.add((idx,), weight, "REPLACE")
             count += 1
 
         if count > 0:
